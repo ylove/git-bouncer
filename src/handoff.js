@@ -17,7 +17,7 @@ import { devNull } from 'node:os'
 import path from 'node:path'
 import { run, which, trustedPathDirs } from './proc.js'
 import { validateDir } from './cli.js'
-import { DOTNET_FLOOR_ID } from '../sandbox/scanner/findings.js'
+import { DOTNET_FLOOR_ID, BUILD_FLOOR_PREFIX } from '../sandbox/scanner/findings.js'
 
 // Host git runs with none of the system's or your global configuration (no LFS smudge filter, no hooks
 // path, no fsmonitor, no aliases), plus explicit hardening on every command.
@@ -244,6 +244,18 @@ export function dotnetHandoffNote(pm, findings = []) {
     'git-bouncer never calls a .NET build safe and does not restore or build it for you: build and open it only in a throwaway environment (a VM, container or Codespace with no credentials).'
 }
 
+/**
+ * Build systems git-bouncer doesn't model (issue #36): what to tell someone who just cloned such a project.
+ * @returns {string|null}
+ */
+export function buildHandoffNote(findings) {
+  const floors = Array.isArray(findings) ? findings.filter(f => typeof f?.id === 'string' && f.id.startsWith(BUILD_FLOOR_PREFIX)) : []
+  if (!floors.length) return null
+  return 'Opening this project in an IDE, installing its dependencies or building it runs its own build code, which git-bouncer does not model ' +
+    `(${floors.map(f => f.id.slice(BUILD_FLOOR_PREFIX.length).toLowerCase()).join(', ')}; the scan explained each). ` +
+    'Do those things only in a throwaway environment (a VM, container or Codespace with no credentials), not on this machine.'
+}
+
 /** Submodules weren't fetched or checked: bringing them in brings in unchecked code (1.1.0 release audit, L5). */
 export function submoduleHandoffNote(findings) {
   if (!Array.isArray(findings) || !findings.some(f => f?.id === 'GIT-SUBMODULES')) return null
@@ -392,6 +404,8 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     const pm = report.packageManager
     const dotnet = dotnetHandoffNote(pm, findings)
     if (dotnet) out.note(dotnet)
+    const build = buildHandoffNote(findings)
+    if (build) out.note(build)
     const sub = submoduleHandoffNote(findings)
     if (sub) out.note(sub)
     if (pm && pm.kind === 'dotnet') return { dest, installed: false, ignoreScripts: null, manual: null }

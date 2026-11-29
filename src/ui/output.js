@@ -39,19 +39,21 @@ export function createOutput(stream = process.stderr) {
     },
 
     /**
-     * @param {{dotnet?: false|'clean'|'warnings'}} [opts]  dotnet: the result is incomplete only because this is
-     *   a .NET repo (DOTNET-BUILD-UNVERIFIED is the only coverage gap), with or without other warnings
+     * @param {{floor?: false|'clean'|'warnings', dotnet?: boolean}} [opts]
+     *   floor: the result is incomplete only because of a floor (a .NET build, or a build system git-bouncer
+     *   doesn't model), with or without other warnings. dotnet: the .NET floor is the only one.
      */
-    verdict(v, counts, { dotnet = false } = {}) {
+    verdict(v, counts, { floor = false, dotnet = false } = {}) {
+      const never = dotnet ? 'git-bouncer never calls a .NET build safe.' : 'opening or building this project runs code git-bouncer does not model.'
       const tally = ['critical', 'high', 'medium', 'low', 'info', 'unknown'].filter(k => counts[k]).map(k => `${counts[k]} ${k}`).join(', ') || 'no findings'
       const text = {
-        pass: c.green(c.bold('✔ LET IN')) + c.green('  No red flags found.'),
+        pass: c.green(c.bold('✔ LET IN')) + c.green('  No known red flags. Running the project still runs its code.'),
         warn: c.yellow(c.bold('\u25B2 WARNING')) + c.yellow('  Nothing that clearly attacks you, but look at the warnings above first.'),
         fail: c.red(c.bold('✖ TURNED AWAY')) + c.red('  This repo shows signs it could attack your machine.'),
-        incomplete: dotnet === 'clean'
-          ? c.yellow(c.bold('? BUILD IT IN A SANDBOX')) + c.yellow('  No known red flags, but git-bouncer never calls a .NET build safe.')
-          : dotnet === 'warnings'
-            ? c.yellow(c.bold('? BUILD IT IN A SANDBOX')) + c.yellow('  Look at the warnings above first; git-bouncer never calls a .NET build safe.')
+        incomplete: floor === 'clean'
+          ? c.yellow(c.bold('? BUILD IT IN A SANDBOX')) + c.yellow(`  No known red flags, but ${never}`)
+          : floor === 'warnings'
+            ? c.yellow(c.bold('? BUILD IT IN A SANDBOX')) + c.yellow(`  Look at the warnings above first; ${never}`)
             : c.yellow(c.bold('? INCOMPLETE')) + c.yellow('  The pat-down did not finish, so this is not a clean result.'),
       }[v]
       write('')

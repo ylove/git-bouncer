@@ -13,11 +13,12 @@ import { handoff, HandoffError } from '../handoff.js'
 import { idCheck as realIdCheck } from '../idcheck/index.js'
 import { snykReady, snykTest, snykUnavailable } from '../snyk.js'
 import { clean } from '../ui/sanitize.js'
-import { COVERAGE_GAPS, DOTNET_FLOOR_ID } from '../../sandbox/scanner/findings.js'
+import { isGap, isFloor, DOTNET_FLOOR_ID } from '../../sandbox/scanner/findings.js'
 import { has } from '../proc.js'
 
-// COVERAGE_GAPS (imported above, shared with the scanner so its report caps never drop one): findings that
-// mean "a check didn't run to the end". The result is then INCOMPLETE, not a WARN.
+// isGap (imported above, shared with the scanner so its report caps never drop one): findings that mean
+// "a check didn't run to the end", plus the floors ("git-bouncer never calls this kind of build safe").
+// The result is then INCOMPLETE, not a WARN.
 
 /** The ID check (src/idcheck): look-alikes, known-bad repos and reputation, before anything downloads. */
 async function runIdCheck(target, deps) {
@@ -239,13 +240,14 @@ export async function check(cmd, deps) {
     const sandboxFindings = all.filter(f => !id.findings.includes(f))
     if (sandboxFindings.length) out.findings(sandboxFindings)
     else out.note('nothing suspicious found')
-    const gaps = all.filter(f => COVERAGE_GAPS.has(f.id))
+    const gaps = all.filter(f => isGap(f.id))
     const v = computeVerdict(all, { complete: complete && id.complete !== false && gaps.length === 0 })
-    // Incomplete only because it's a .NET repo (git-bouncer never calls a .NET build safe): said as that,
-    // not as a pat-down that didn't finish.
-    const dotnetOnly = v.verdict === 'incomplete' && complete && id.complete !== false && gaps.length > 0 && gaps.every(g => g.id === DOTNET_FLOOR_ID)
-    const otherWarnings = all.some(f => f.severity === 'medium' && f.id !== DOTNET_FLOOR_ID)
-    out.verdict(v.verdict, v.counts, { dotnet: dotnetOnly ? (otherWarnings ? 'warnings' : 'clean') : false })
+    // Incomplete only because of a floor (git-bouncer never calls a .NET build, or a build system it doesn't
+    // model, safe): said as that, not as a pat-down that didn't finish.
+    const floorOnly = v.verdict === 'incomplete' && complete && id.complete !== false && gaps.length > 0 && gaps.every(g => isFloor(g.id))
+    const dotnetOnly = floorOnly && gaps.every(g => g.id === DOTNET_FLOOR_ID)
+    const otherWarnings = all.some(f => f.severity === 'medium' && !isFloor(f.id))
+    out.verdict(v.verdict, v.counts, { floor: floorOnly ? (otherWarnings ? 'warnings' : 'clean') : false, dotnet: dotnetOnly })
     if (report?.target?.commit) out.note(`scanned commit ${report.target.commit} (${report.stats?.files ?? '?'} files)`)
 
     if (json) {
@@ -258,6 +260,8 @@ export async function check(cmd, deps) {
     out.line()
     if (dotnetOnly && report && report.status === 'ok') {
       out.note(`${otherWarnings ? 'Nothing that clearly attacks you was found, but look at the warnings above.' : 'Nothing known-bad was found.'} Because this is a .NET project, git-bouncer doesn't call it safe to build: build and open it only in a throwaway environment (a VM, container or Codespace with no credentials).`)
+    } else if (floorOnly && report && report.status === 'ok') {
+      out.note(`${otherWarnings ? 'Nothing that clearly attacks you was found, but look at the warnings above.' : 'Nothing known-bad was found.'} But opening this project in an IDE, installing its dependencies or building it runs code git-bouncer does not model (see the findings above), so it doesn't call it safe: open and build it only in a throwaway environment (a VM, container or Codespace with no credentials).`)
     } else if (v.verdict === 'incomplete' && report && report.status === 'ok' && !v.counts.critical && !v.counts.high) {
       out.note(`Some checks couldn't finish (${[...new Set(gaps.map(g => g.id))].join(', ') || 'see above'}). Nothing bad was found in what could be checked, but parts of this repo were not checked at all, so this is not a clean result.`)
     }
