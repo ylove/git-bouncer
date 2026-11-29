@@ -41,6 +41,7 @@ function killTree(child, grouped) {
  *          onStderr?: (chunk: string) => void, inherit?: boolean, graceMs?: number}} [opts]
  *   inherit: connect the child to this terminal (used for installs the user asked for)
  *   graceMs: how long after a timeout kill to wait for the child before giving up on it
+ *   keepOnSignal: a Ctrl-C or kill sent to git-bouncer is not passed on to this child (cleanup must finish)
  * @returns {Promise<{code: number, signal: string|null, stdout: string, stderr: string, timedOut: boolean, truncated: boolean, error?: Error}>}
  *   signal: set when the child was stopped by a signal (Ctrl-C, kill); code is then -1
  *
@@ -48,7 +49,7 @@ function killTree(child, grouped) {
  * everything it started (git -> a remote helper, a container CLI -> its plugins), not just the top
  * process. And the promise settles soon after the kill even if some survivor still holds a pipe open.
  */
-export function run(cmd, args, { cwd, env = process.env, timeoutMs = 120_000, input, maxStdout = 64 * 1024 * 1024, onStderr, inherit = false, graceMs = 2_000 } = {}) {
+export function run(cmd, args, { cwd, env = process.env, timeoutMs = 120_000, input, maxStdout = 64 * 1024 * 1024, onStderr, inherit = false, graceMs = 2_000, keepOnSignal = false } = {}) {
   return new Promise(resolve => {
     let stdout = ''
     let stderr = ''
@@ -64,7 +65,7 @@ export function run(cmd, args, { cwd, env = process.env, timeoutMs = 120_000, in
       resolve({ code: -1, signal: null, stdout: '', stderr: String(error), timedOut: false, truncated: false, error })
       return
     }
-    if (grouped && child.pid) groups.add(child)
+    if (grouped && child.pid && !keepOnSignal) groups.add(child)
     let grace
     const settle = result => {
       if (settled) return

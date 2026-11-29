@@ -120,8 +120,12 @@ export async function check(cmd, deps) {
   let runtime = null
   let keep = options.keep
   let halfCloned = null // a destination folder the handoff is still filling in
-  const cleanup = async () => { if (session && runtime && !keep) { await runtime.destroy(session).catch(() => {}); session = null } }
+  const cleanup = async () => { if (session && runtime && !keep) { await runtime.destroy(session).catch(e => out.note(clean(String(e?.message ?? e), { max: 300 }))); session = null } }
+  let interrupted = false
   const onSignal = async signal => {
+    // A second Ctrl-C while the sandbox is being removed must not stop the removal half-way.
+    if (interrupted) { out.note('Still removing the sandbox, one moment...'); return }
+    interrupted = true
     out.line(); out.note(`Interrupted (${signal}): removing the sandbox${halfCloned ? ' and the unfinished clone' : ''}...`)
     keep = false
     await cleanup()
@@ -129,7 +133,7 @@ export async function check(cmd, deps) {
     process.exit(signal === 'SIGINT' ? 130 : 143)
   }
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
-  for (const s of signals) process.once(s, onSignal)
+  for (const s of signals) process.on(s, onSignal)
 
   try {
     out.line(`${out.c.bold('git-bouncer')} ${out.c.dim(version)}  checking ${clean(target.display)}${options.ref ? ` @ ${clean(options.ref)}` : ''}`)
@@ -271,7 +275,7 @@ export async function check(cmd, deps) {
       const del = CLOUD[runtime.name] || runtime.name === 'codespace' ? true : await prompter.confirm('Delete the sandbox and everything in it?', { defaultYes: true, safeAnswer: true })
       if (!del) {
         keep = true
-        out.note(`Kept. Look around with: ${runtime.name} exec -it ${session.name} sh   (then: ${runtime.name} rm -f ${session.name})`)
+        out.note(`Kept for up to an hour. Look around with: ${runtime.name} exec -it ${session.name} sh   (then: ${runtime.name} rm -f ${session.name})`)
       }
       return v.exitCode
     }

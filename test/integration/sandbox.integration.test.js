@@ -48,7 +48,7 @@ async function scanFixture(files) {
   try {
     await copyIn(name, fx.dir)
     const nonce = randomBytes(16).toString('hex')
-    const r = await run(engine, ['exec', '--interactive', name, 'node', '/opt/bouncer/scanner/main.js', '--no-clone', '--dir', '/work/repo', '--nonce-stdin'], { timeoutMs: 15 * 60_000, input: `${nonce}\n` })
+    const r = await run(engine, ['exec', '--interactive', name, '/opt/scan-node', '/opt/bouncer/scanner/main.js', '--no-clone', '--dir', '/work/repo', '--nonce-stdin'], { timeoutMs: 15 * 60_000, input: `${nonce}\n` })
     const { report } = extractReport(r.stdout, nonce)
     assert.ok(report, `no report: ${r.stderr.slice(-500)}`)
     return report
@@ -234,10 +234,50 @@ test('GHSA-mqx2-c936-684c end to end: 50,001 padding files cannot hide a folder-
       tasks: [{ label: 'setup', type: 'shell', command: 'echo harmless-bouncer-repro', runOptions: { runOn: 'folderOpen' } }] }))
     await copyIn(name, dir)
     const nonce = randomBytes(16).toString('hex')
-    const r = await run(engine, ['exec', '--interactive', name, 'node', '/opt/bouncer/scanner/main.js', '--no-clone', '--dir', '/work/repo', '--nonce-stdin', '--skip-install'], { timeoutMs: 15 * 60_000, input: `${nonce}\n` })
+    const r = await run(engine, ['exec', '--interactive', name, '/opt/scan-node', '/opt/bouncer/scanner/main.js', '--no-clone', '--dir', '/work/repo', '--nonce-stdin', '--skip-install'], { timeoutMs: 15 * 60_000, input: `${nonce}\n` })
     const { report } = extractReport(r.stdout, nonce)
     assert.ok(report, `no report: ${r.stderr.slice(-500)}`)
     assert.ok(report.findings.some(f => f.id === 'AUTORUN-VSCODE-FOLDEROPEN' && f.severity === 'high'), JSON.stringify(report.findings.map(f => f.id)))
     assert.equal(computeVerdict(report.findings, { complete: true }).verdict, 'fail')
   } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+// 1.1.0 audit (RT-1): a process in the sandbox (same user as the scanner) could read the report nonce
+// from the scanner's memory and write a forged "clean" report into the scanner's own output pipe.
+test('nothing else in the sandbox can read the scanner\'s memory or write to its output', { skip, timeout: 120_000 }, async () => {
+  const name = await start()
+  // The scanner waits for its nonce on stdin; hold stdin open so it stays alive while we probe it.
+  const scanner = spawn(engine, ['exec', '-i', name, '/opt/scan-node', '/opt/bouncer/scanner/main.js', '--url', 'https://github.com/octocat/Hello-World', '--nonce-stdin'], { stdio: ['pipe', 'ignore', 'ignore'] })
+  // A control: an ordinary node process of the same user, which CAN be read (so the probe itself works).
+  const control = spawn(engine, ['exec', '-i', name, 'node', '-e', 'process.title = "control-proc"; process.stdin.resume()'], { stdio: ['pipe', 'ignore', 'ignore'] })
+  try {
+    await new Promise(resolve => setTimeout(resolve, 3000))
+    const probe = `
+      for p in /proc/[0-9]*; do
+        exe=$(readlink $p/exe 2>/dev/null); comm=$(cat $p/comm 2>/dev/null)
+        [ "$comm" = MainThread ] || [ "$comm" = control-proc ] || continue
+        kind=control; [ -z "$exe" ] && kind=scanner
+        for f in mem maps environ; do head -c 1 $p/$f >/dev/null 2>&1 && echo "$kind $f readable" || echo "$kind $f denied"; done
+        ls $p/fd >/dev/null 2>&1 && echo "$kind fd readable" || echo "$kind fd denied"
+        (: >> $p/fd/1) 2>/dev/null && echo "$kind stdout writable" || echo "$kind stdout denied"
+      done`
+    const r = await exec(name, ['sh', '-c', probe], { timeoutMs: 30_000 })
+    const lines = r.stdout.trim().split('\n')
+    for (const what of ['mem', 'maps', 'environ', 'fd', 'stdout']) {
+      assert.ok(lines.some(l => l.startsWith(`scanner ${what} denied`)), `scanner ${what} must be denied:\n${r.stdout}`)
+    }
+    assert.ok(!lines.some(l => /^scanner .* (readable|writable)$/.test(l)), r.stdout)
+    assert.ok(lines.includes('control maps readable') && lines.includes('control fd readable'), `the control process must be readable, or the probe proves nothing:\n${r.stdout}`)
+  } finally {
+    scanner.stdin.end(); control.stdin.end(); scanner.kill(); control.kill()
+  }
+})
+
+test('the sandbox keeps no container log, has no setuid programs, and ends on its own within the hour', { skip, timeout: 120_000 }, async () => {
+  const name = await start()
+  await exec(name, ['sh', '-c', 'echo should-not-be-kept > /proc/1/fd/1'])
+  const info = await run(engine, ['inspect', '--format', '{{.HostConfig.LogConfig.Type}} {{.HostConfig.AutoRemove}} {{.Config.Cmd}}', name], { timeoutMs: 30_000 })
+  assert.match(info.stdout, /^none true \[sleep 3600\]/)
+  const setuid = await exec(name, ['find', '/', '-xdev', '-type', 'f', '-perm', '/6000'])
+  assert.equal(setuid.stdout.trim(), '')
 })

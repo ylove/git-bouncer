@@ -32,8 +32,16 @@ const MINIMAL_ENV = () => {
 
 /** The exact `run` flags. Exported so tests (and curious readers) can see them in one place. */
 export function runArgs({ name, image, workSize = '3g' }) {
-  return ['run', '--detach', '--name', name, ...sandboxFlags({ workSize }), image]
+  // --rm: when the sandbox's idle process ends (an hour at most), the engine removes the container itself.
+  return ['run', '--detach', '--rm', '--name', name, ...sandboxFlags({ workSize }), image]
 }
+
+/**
+ * The node the scanner runs from, inside the image: executable but unreadable by the sandbox user, which
+ * makes the scanner's process non-dumpable (see sandbox/Dockerfile). Nothing else in the sandbox can read
+ * its memory or write to its output.
+ */
+export const SCANNER_NODE = '/opt/scan-node'
 
 /**
  * The hardening every sandbox gets, local or in the cloud (src/runtimes/gcp.js and aws.js use this
@@ -56,6 +64,11 @@ export function sandboxFlags({ workSize = '3g' } = {}) {
     '--memory', '4g',
     '--cpus', '2',
     '--network', 'bridge',
+    // Nothing the sandbox prints is kept by the engine: a process in it could otherwise fill the engine's
+    // disk through the container log, outside every size limit above.
+    '--log-driver', 'none',
+    // No swap on top of the memory limit.
+    '--memory-swap', '4g',
     '--pull=never',
   ]
 }
@@ -84,7 +97,7 @@ export async function sandboxHash(dir = SANDBOX_DIR) {
  * @param {'docker'|'podman'} engine
  * @param {{exec?: typeof run, onLog?: (s: string) => void}} [opts]
  */
-export function createContainerRuntime(engine, { exec = run, onLog = () => {} } = {}) {
+export function createContainerRuntime(engine, { exec = run, onLog = () => {}, retryMs = 500 } = {}) {
   if (engine !== 'docker' && engine !== 'podman') throw new Error(`unknown engine ${engine}`)
   // The engine is found once, on trusted PATH entries only (never the current folder or node_modules).
   let bin
@@ -143,7 +156,7 @@ export function createContainerRuntime(engine, { exec = run, onLog = () => {} } 
       const started = await cli(runArgs({ name, image }), { timeoutMs: 60_000 })
       if (started.code !== 0) throw Object.assign(new Error(`could not start the sandbox: ${started.stderr.trim().split('\n').pop()}`), { session })
       // The nonce goes in on stdin: arguments are visible to every process in the container (/proc/*/cmdline).
-      const scanArgs = ['exec', '--interactive', name, 'node', '/opt/bouncer/scanner/main.js', '--url', url, '--nonce-stdin']
+      const scanArgs = ['exec', '--interactive', name, SCANNER_NODE, '/opt/bouncer/scanner/main.js', '--url', url, '--nonce-stdin']
       if (ref) scanArgs.push('--ref', ref)
       const r = await cli(scanArgs, { timeoutMs: 30 * 60_000, input: `${nonce}\n`, onStderr: s => onLog(s.trimEnd()) })
       return { reportText: r.stdout, exitCode: r.code, timedOut: r.timedOut, session }
@@ -157,9 +170,21 @@ export function createContainerRuntime(engine, { exec = run, onLog = () => {} } 
       return r.stdout
     },
 
+    /**
+     * Remove the sandbox, and make sure it is gone: an interrupt can arrive while the engine is still
+     * creating the container, so one `rm` can come too early. Throws when it is still there at the end.
+     */
     async destroy(session) {
       if (!session) return
-      await cli(['rm', '--force', '--volumes', session.name], { timeoutMs: 60_000 })
+      let last = ''
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt) await new Promise(resolve => setTimeout(resolve, retryMs))
+        const rm = await cli(['rm', '--force', '--volumes', session.name], { timeoutMs: 60_000, keepOnSignal: true })
+        const left = await cli(['ps', '--all', '--quiet', '--filter', `name=^${session.name}$`], { timeoutMs: 30_000, keepOnSignal: true })
+        if (left.code === 0 && left.stdout.trim() === '') return
+        last = (rm.stderr || left.stderr || '').trim().split('\n').pop() || ''
+      }
+      throw new Error(`could not remove the sandbox ${session.name}${last ? `: ${last}` : ''}. Remove it with: ${engine} rm -f ${session.name}`)
     },
 
     describe() { return `${engine} (local, locked-down container)` },
