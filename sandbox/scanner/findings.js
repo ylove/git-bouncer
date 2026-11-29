@@ -11,6 +11,14 @@
 
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info']
 
+// Written to .git/info/attributes before any checkout, in the sandbox and on your machine. It outranks every
+// .gitattributes file in the repo and switches off everything that makes git write different bytes than
+// it stores: line-ending and text conversion, working-tree-encoding, $Id$ expansion, filters. So the
+// files the sandbox checks, and the files you get, are exactly the stored ones, on every system.
+// (1.1.0 audit: `package.json working-tree-encoding=IBM1047` made the Linux sandbox see gibberish where
+// macOS git, which doesn't know that encoding, wrote the real file.)
+export const RAW_CHECKOUT_ATTRIBUTES = '* -text -eol -working-tree-encoding -ident -filter -export-subst\n'
+
 // git-bouncer never calls a .NET build safe (checks/dotnet-floor.js): this gap is on every .NET repo.
 export const DOTNET_FLOOR_ID = 'DOTNET-BUILD-UNVERIFIED'
 

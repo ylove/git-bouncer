@@ -11,10 +11,11 @@
 //   credential.helper=  (+ GIT_TERMINAL_PROMPT=0)          no credentials are available or asked for
 //   no submodules                                          listed and reported, never fetched
 
-import { mkdir, lstat, rm, cp, readdir } from 'node:fs/promises'
+import { mkdir, lstat, rm, cp, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { run, cleanEnv } from './proc.js'
 import { foldPath } from './paths.js'
+import { RAW_CHECKOUT_ATTRIBUTES } from './findings.js'
 
 export const GIT_HARDENING = [
   '-c', 'protocol.allow=never',
@@ -75,6 +76,9 @@ export async function hardenedClone(url, ref, dir) {
   }
 
   await must('git init', ['init', '-q', dir], path.dirname(dir))
+  // Check out the stored bytes, whatever the repo's .gitattributes say (see RAW_CHECKOUT_ATTRIBUTES).
+  await mkdir(path.join(dir, '.git', 'info'), { recursive: true })
+  await writeFile(path.join(dir, '.git', 'info', 'attributes'), RAW_CHECKOUT_ATTRIBUTES)
   // A config value, not an argument, so a URL can never be parsed as an option.
   await must('set remote', ['config', 'remote.origin.url', url])
 

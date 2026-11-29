@@ -12,12 +12,12 @@
 // inside it: a repo can ship its own `npm.cmd` or `node_modules/.bin/git`, and on Windows the current
 // folder is searched before PATH.
 
-import { lstat, rm, writeFile, readdir, open, constants, realpath } from 'node:fs/promises'
+import { lstat, rm, mkdir, writeFile, readdir, open, constants, realpath } from 'node:fs/promises'
 import { devNull } from 'node:os'
 import path from 'node:path'
 import { run, which, trustedPathDirs } from './proc.js'
 import { validateDir } from './cli.js'
-import { DOTNET_FLOOR_ID, BUILD_FLOOR_PREFIX } from '../sandbox/scanner/findings.js'
+import { DOTNET_FLOOR_ID, BUILD_FLOOR_PREFIX, RAW_CHECKOUT_ATTRIBUTES } from '../sandbox/scanner/findings.js'
 
 // Host git runs with none of the system's or your global configuration (no LFS smudge filter, no hooks
 // path, no fsmonitor, no aliases), plus explicit hardening on every command.
@@ -96,6 +96,7 @@ export function validateGeneratedLockfile(text) {
     if (key === '') continue
     if (!KEY.test(key.replace(/\/$/, '')) || key.includes('..')) throw new HandoffError(`the generated lockfile has an unexpected entry (${key.slice(0, 80)})`)
     if (!p || typeof p !== 'object' || p.link || p.bundled || p.inBundle) throw new HandoffError(`the generated lockfile has a linked or bundled entry (${key.slice(0, 80)})`)
+    if (p.hasShrinkwrap !== undefined && p.hasShrinkwrap !== false) throw new HandoffError(`the generated lockfile has a package that brings its own lockfile (${key.slice(0, 80)})`)
     const plain = typeof p.resolved === 'string' && (() => { try { return new URL(p.resolved).href === p.resolved && !/%2e/i.test(p.resolved) } catch { return false } })()
     if (typeof p.resolved !== 'string' || !plain || !/^https:\/\/registry\.npmjs\.org\/[^?#]+\.tgz$/.test(p.resolved) ||
         typeof p.integrity !== 'string' || !/^sha512-[A-Za-z0-9+/=]+$/.test(p.integrity)) {
@@ -150,6 +151,9 @@ export function lockfileNotRegistryOnly(text) {
         return `its lockfile links a package to a folder outside the repo (${label(key)})`
       }
       if (!fromRegistry(p)) return `its lockfile has packages from outside the npm registry, or without a sha512 hash (${label(key)})`
+      // A package that ships its own npm-shrinkwrap.json: npm installs what THAT file lists under it (any
+      // URL, any git repository), not what this lockfile shows. Any value but an absent or false flag counts.
+      if (p.hasShrinkwrap !== undefined && p.hasShrinkwrap !== false) return `its lockfile has a package that brings its own lockfile, which npm would follow to other servers (${label(key)})`
     }
     // lockfileVersion 2 also carries the old "dependencies" section, which an older npm reads instead.
     // The repo can choose which npm runs (a Volta pin, for one), so that section must be clean too.
@@ -277,7 +281,7 @@ export function manualInstallHint(kind, { berry = false } = {}) {
       ? 'yarn install --immutable --mode=skip-build   (note: this runs the Yarn release committed in .yarn/releases; review it first)'
       : 'yarn install --frozen-lockfile --ignore-scripts'
   }
-  return { npm: 'npm ci --ignore-scripts', pnpm: 'pnpm install --frozen-lockfile --ignore-scripts', bun: 'bun install --frozen-lockfile --ignore-scripts' }[kind] || null
+  return { npm: 'npm ci --ignore-scripts', pnpm: 'pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile', bun: 'bun install --frozen-lockfile --ignore-scripts' }[kind] || null
 }
 
 /**
@@ -353,6 +357,10 @@ export async function handoff({ target, report, findings, dir, install, runtime,
       const r = await git(args)
       if (r.code !== 0) throw new HandoffError(`could not create the repository: ${r.stderr.trim().split('\n').pop()}`)
     }
+    // The same rule as the sandbox's checkout: write the stored bytes, whatever the repo's .gitattributes
+    // say. Otherwise git here and git there can turn one stored file into two different files.
+    await mkdir(path.join(dest, '.git', 'info'), { recursive: true })
+    await writeFile(path.join(dest, '.git', 'info', 'attributes'), RAW_CHECKOUT_ATTRIBUTES)
     let fetched = await git(steps.fetch)
     if (fetched.code !== 0 && !isSha) {
       // This server won't hand out a commit by its ID. Ask for the branch by name (still one commit), and
@@ -396,6 +404,9 @@ export async function handoff({ target, report, findings, dir, install, runtime,
       ? `This is a one-commit copy of exactly what was scanned, on branch ${branch} (tracking origin/${branch}). Its history and anything newer were not downloaded: \`git pull\` or \`git fetch --unshallow\` would bring in commits git-bouncer has not checked, so run git-bouncer again before you do.`
       : `This is a one-commit copy of exactly what was scanned${target.ref ? ` (${target.ref}, as a detached HEAD)` : ' (detached HEAD)'}. Its history and anything newer were not downloaded: \`git fetch --unshallow origin\` would bring in commits git-bouncer has not checked, so run git-bouncer again before you do.`)
     if (links) out.note(`${links} symlink(s) were written as plain text files holding their targets. After reviewing them, restore real links with: cd ${dir} && git config core.symlinks true && git checkout -- .`)
+    if (await lstat(path.join(dest, '.gitattributes')).catch(() => null)) {
+      out.note(`This repo has a .gitattributes file. Its files were written exactly as stored, as the sandbox checked them: line-ending and encoding conversion and filters (Git LFS among them) are switched off in .git/info/attributes. To turn them back on after reviewing .gitattributes: cd ${dir} && rm .git/info/attributes && git checkout -- .`)
+    }
     created = false // from here on, the folder is the user's
     onCreated(null)
 
