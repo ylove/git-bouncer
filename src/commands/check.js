@@ -96,6 +96,20 @@ async function printPlan(runtime, target, options, stdout) {
  *          snyk?: {installed: () => Promise<boolean>, ready: () => Promise<boolean>, test: Function}}} deps
  *   snyk: replaces the Snyk CLI (tests use this so they never spend real Snyk tests)
  */
+/**
+ * What the sandbox runtime said about the run itself, beyond the report text.
+ * @param {{exitCode?: number, timedOut?: boolean}} result
+ * @returns {string[]}
+ */
+export function runtimeProblems(result) {
+  const problems = []
+  if (result?.timedOut) problems.push('the sandbox ran out of time')
+  if (result?.exitCode !== undefined && result.exitCode !== 0) {
+    problems.push(`the scanner ended with exit code ${Number.isInteger(result.exitCode) ? result.exitCode : 'unknown'}`)
+  }
+  return problems
+}
+
 export async function check(cmd, deps) {
   const { out, prompter, stdout, version } = deps
   const { target, options } = cmd
@@ -185,7 +199,14 @@ export async function check(cmd, deps) {
       return EXIT.ERROR
     }
     session = result.session
-    const { report, complete, problems } = extractReport(result.reportText, nonce)
+    const extracted = extractReport(result.reportText, nonce)
+    const { report, problems } = extracted
+    // A report is only the whole story when the run that printed it also ended normally. The scanner
+    // exits 0 after printing a report, so a timeout or any other exit code means something was cut
+    // short or went wrong around it, and that can never be a pass.
+    const runProblems = runtimeProblems(result)
+    problems.push(...runProblems)
+    const complete = extracted.complete && runProblems.length === 0
     if (report) all.push(...report.findings)
     for (const p of problems) {
       all.push({ id: 'SCAN-INCOMPLETE', severity: 'medium', title: 'The pat-down did not complete', detail: p })

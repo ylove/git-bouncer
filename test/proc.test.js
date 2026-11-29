@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -80,4 +80,52 @@ test('run() reports the signal that stopped a program, instead of a bare -1', as
   assert.equal(r.signal, 'SIGTERM')
   const ok = await run(process.execPath, ['-e', 'process.exit(3)'])
   assert.deepEqual([ok.code, ok.signal], [3, null])
+})
+
+// Issue #38: the timeout must bound the command, and stop what the command started.
+test('run(): a timeout kills the whole process group and settles even when a grandchild holds the pipes', { skip: process.platform === 'win32' }, async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'bouncer-proc-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const pidFile = path.join(dir, 'grandchild.pid')
+  // The child starts a grandchild that inherits stdout/stderr and sleeps for a minute, then sleeps too.
+  const grandchild = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 60000)`
+  const childSrc = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], { stdio: 'inherit' }); setTimeout(() => {}, 60000)`
+  const started = Date.now()
+  const r = await run(process.execPath, ['-e', childSrc], { timeoutMs: 1500, graceMs: 500 })
+  assert.equal(r.timedOut, true)
+  assert.ok(Date.now() - started < 10_000, 'the timeout bounds the call')
+  const pid = Number(readFileSync(pidFile, 'utf8'))
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the grandchild was killed too')
+})
+
+test('run(): a survivor that left the group cannot hold the call open past the grace period', { skip: process.platform === 'win32' }, async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'bouncer-proc-'))
+  const pidFile = path.join(dir, 'escaped.pid')
+  t.after(() => { try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL') } catch { /* gone */ } rmSync(dir, { recursive: true, force: true }) })
+  // detached: the grandchild leads its own group, so the group kill misses it, and it keeps our pipes.
+  const grandchild = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 20000)`
+  const childSrc = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], { stdio: 'inherit', detached: true }); setTimeout(() => {}, 60000)`
+  const started = Date.now()
+  const r = await run(process.execPath, ['-e', childSrc], { timeoutMs: 1500, graceMs: 500 })
+  assert.equal(r.timedOut, true)
+  assert.notEqual(r.code, 0)
+  assert.ok(Date.now() - started < 8_000, `settled in ${Date.now() - started} ms`)
+})
+
+test('run(): Ctrl-C still reaches a child in its own process group, and the default exit is kept', { skip: process.platform === 'win32' }, async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'bouncer-proc-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const pidFile = path.join(dir, 'child.pid')
+  const inner = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 60000)`
+  const outer = `import { run } from ${JSON.stringify(procModule)}
+await run(process.execPath, ['-e', ${JSON.stringify(inner)}], { timeoutMs: 60000 })`
+  const parent = spawn(process.execPath, ['--input-type=module', '-e', outer], { stdio: 'ignore' })
+  const exited = new Promise(resolve => parent.on('exit', (code, signal) => resolve({ code, signal })))
+  for (let i = 0; i < 100 && !existsSync(pidFile); i++) await new Promise(resolve => setTimeout(resolve, 50))
+  const pid = Number(readFileSync(pidFile, 'utf8'))
+  parent.kill('SIGINT')
+  assert.deepEqual(await exited, { code: null, signal: 'SIGINT' })
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the child got the signal')
 })

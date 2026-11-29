@@ -9,29 +9,80 @@ import { stat, access, constants } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 
+const WIN = process.platform === 'win32'
+
+// Children that lead their own process group (see run()). The terminal's Ctrl-C only reaches our own
+// group, so the signals a terminal or a supervisor sends us are passed on to theirs.
+const groups = new Set()
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  // First in line, so children that a later handler starts (removing the sandbox) are never hit.
+  process.prependListener(sig, function forward() {
+    for (const child of groups) { try { process.kill(-child.pid, sig) } catch { /* already gone */ } }
+    // Nobody else handles this signal: behave as if we had never listened.
+    if (process.listenerCount(sig) === 1) { process.removeListener(sig, forward); process.kill(process.pid, sig) }
+  })
+}
+
+/** Stop a child and everything it started. */
+function killTree(child, grouped) {
+  if (WIN && child.pid) {
+    // taskkill by full path: PATH is never consulted for a program that kills processes.
+    const taskkill = path.join(process.env.SystemRoot || process.env.windir || 'C:\\Windows', 'System32', 'taskkill.exe')
+    try { spawn(taskkill, ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {}) } catch { /* fall through */ }
+  }
+  if (grouped) { try { process.kill(-child.pid, 'SIGKILL'); return } catch { /* fall through */ } }
+  try { child.kill('SIGKILL') } catch { /* already gone */ }
+}
+
 /**
  * @param {string} cmd
  * @param {string[]} args
  * @param {{cwd?: string, env?: object, timeoutMs?: number, input?: string|Buffer, maxStdout?: number,
- *          onStderr?: (chunk: string) => void, inherit?: boolean}} [opts]
+ *          onStderr?: (chunk: string) => void, inherit?: boolean, graceMs?: number}} [opts]
  *   inherit: connect the child to this terminal (used for installs the user asked for)
+ *   graceMs: how long after a timeout kill to wait for the child before giving up on it
  * @returns {Promise<{code: number, signal: string|null, stdout: string, stderr: string, timedOut: boolean, truncated: boolean, error?: Error}>}
  *   signal: set when the child was stopped by a signal (Ctrl-C, kill); code is then -1
+ *
+ * The timeout is a hard bound. On POSIX the child leads its own process group, so the timeout kills
+ * everything it started (git -> a remote helper, a container CLI -> its plugins), not just the top
+ * process. And the promise settles soon after the kill even if some survivor still holds a pipe open.
  */
-export function run(cmd, args, { cwd, env = process.env, timeoutMs = 120_000, input, maxStdout = 64 * 1024 * 1024, onStderr, inherit = false } = {}) {
+export function run(cmd, args, { cwd, env = process.env, timeoutMs = 120_000, input, maxStdout = 64 * 1024 * 1024, onStderr, inherit = false, graceMs = 2_000 } = {}) {
   return new Promise(resolve => {
     let stdout = ''
     let stderr = ''
     let truncated = false
     let timedOut = false
+    let settled = false
     let child
+    // A child attached to this terminal stays in our group: it needs the terminal, and gets its Ctrl-C.
+    const grouped = !WIN && !inherit
     try {
-      child = spawn(cmd, args, { cwd, env, shell: false, windowsHide: true, stdio: inherit ? 'inherit' : ['pipe', 'pipe', 'pipe'] })
+      child = spawn(cmd, args, { cwd, env, shell: false, windowsHide: true, detached: grouped, stdio: inherit ? 'inherit' : ['pipe', 'pipe', 'pipe'] })
     } catch (error) {
       resolve({ code: -1, signal: null, stdout: '', stderr: String(error), timedOut: false, truncated: false, error })
       return
     }
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL') }, timeoutMs)
+    if (grouped && child.pid) groups.add(child)
+    let grace
+    const settle = result => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer); clearTimeout(grace)
+      groups.delete(child)
+      resolve(result)
+    }
+    const giveUp = () => {
+      // Whatever still holds the pipes must not keep us (or the event loop) waiting.
+      for (const stream of [child.stdin, child.stdout, child.stderr]) { try { stream?.destroy() } catch { /* closed */ } }
+      settle({ code: -1, signal: 'SIGKILL', stdout, stderr, timedOut, truncated })
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      killTree(child, grouped)
+      grace = setTimeout(giveUp, graceMs)
+    }, timeoutMs)
     if (!inherit) {
       child.stdout.on('data', b => {
         if (stdout.length + b.length > maxStdout) { truncated = true; return }
@@ -42,11 +93,12 @@ export function run(cmd, args, { cwd, env = process.env, timeoutMs = 120_000, in
         if (stderr.length < 256 * 1024) stderr += s
         if (onStderr) onStderr(s)
       })
+      child.stdin.on('error', () => {}) // the child may exit before reading its input
       if (input !== undefined) child.stdin.end(input)
       else child.stdin.end()
     }
-    child.on('error', error => { clearTimeout(timer); resolve({ code: -1, signal: null, stdout, stderr: stderr + String(error), timedOut, truncated, error }) })
-    child.on('close', (code, signal) => { clearTimeout(timer); resolve({ code: code ?? -1, signal: signal ?? null, stdout, stderr, timedOut, truncated }) })
+    child.on('error', error => settle({ code: -1, signal: null, stdout, stderr: stderr + String(error), timedOut, truncated, error }))
+    child.on('close', (code, signal) => settle({ code: code ?? -1, signal: signal ?? null, stdout, stderr, timedOut, truncated }))
   })
 }
 
