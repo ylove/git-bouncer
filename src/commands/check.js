@@ -13,7 +13,8 @@ import { handoff, HandoffError } from '../handoff.js'
 import { idCheck as realIdCheck } from '../idcheck/index.js'
 import { snykReady, snykTest, snykUnavailable } from '../snyk.js'
 import { clean, safeJson } from '../ui/sanitize.js'
-import { isGap, isFloor, DOTNET_FLOOR_ID } from '../../sandbox/scanner/findings.js'
+import { jsonResult, ID_CHECK_FAILED, SANDBOX_ERROR } from '../json-result.js'
+import { COVERAGE_GAPS, isGap, isFloor, DOTNET_FLOOR_ID } from '../../sandbox/scanner/findings.js'
 import { has } from '../proc.js'
 
 // isGap (imported above, shared with the scanner so its report caps never drop one): findings that mean
@@ -122,9 +123,11 @@ export async function check(cmd, deps) {
   const { target, options } = cmd
   const json = options.json
   // --json promises exactly one JSON object on stdout on every way out of this function, with the repo's
-  // text escaped (safeJson), so a script never mistakes "no output" or a stray line for a result.
-  const emit = obj => { if (json) stdout.write(`${safeJson(obj)}\n`) }
-  const stopped = (stage, error, extra = {}) => emit({ verdict: 'incomplete', stage, target: target.display, error, findings: all, ...extra })
+  // text escaped (jsonResult writes it with safeJson), so a script never mistakes "no output" or a stray
+  // line for a result. Every one carries the same envelope (docs/json-output.md).
+  const emit = r => { if (json) stdout.write(`${jsonResult({ target: target.display, ...r })}\n`) }
+  // Nothing was checked (a dry run, no sandbox runtime, a sandbox that could not run): outcome "error".
+  const stopped = (stage, error, reasons = [], extra = {}) => emit({ verdict: 'incomplete', outcome: 'error', reasons, extra: { stage, error, findings: all, ...extra } })
   const all = []
   let session = null
   let runtime = null
@@ -161,7 +164,7 @@ export async function check(cmd, deps) {
     if (early.verdict === 'fail') {
       out.verdict('fail', early.counts)
       out.note('Turned away at the door: nothing was downloaded.')
-      emit({ verdict: 'fail', stage: 'id-check', target: target.display, findings: id.findings })
+      emit({ verdict: 'fail', outcome: 'fail', reasons: [ID_CHECK_FAILED], extra: { stage: 'id-check', findings: id.findings } })
       return EXIT.FAIL
     }
 
@@ -178,7 +181,7 @@ export async function check(cmd, deps) {
       const a = await CLOUD[options.runtime]({}).available().catch(e => ({ ok: false, reason: e.message }))
       if (!a.ok) out.note(`Not runnable yet: ${a.reason}`)
       out.note('Dry run: nothing was checked, so this exits 2, never 0.')
-      stopped('dry-run', 'dry run: nothing was checked', { plan })
+      stopped('dry-run', 'dry run: nothing was checked', [], { plan })
       return EXIT.ERROR
     }
     out.step('Pat-down: cloning into a throwaway sandbox with none of your credentials')
@@ -196,7 +199,7 @@ export async function check(cmd, deps) {
         for (const step of offer.nextSteps || []) out.note(step)
         if (offer.installed) out.note('Installed. Run the same bouncer command again to check the repo.')
       }
-      stopped('sandbox', `no sandbox runtime is available: ${clean(picked.reasons.map(r => String(r).replace(/[.\s]+$/, '')).join('; '), { max: 300 })}`)
+      stopped('sandbox', `no sandbox runtime is available: ${clean(picked.reasons.map(r => String(r).replace(/[.\s]+$/, '')).join('; '), { max: 300 })}`, [SANDBOX_ERROR])
       return EXIT.ERROR
     }
 
@@ -217,7 +220,7 @@ export async function check(cmd, deps) {
       if (e?.discardSandbox) keep = false // a sandbox that must not be used is removed even with --keep
       out.note(`The sandbox could not run: ${why}`)
       if (process.env.BOUNCER_DEBUG && e?.stack) process.stderr.write(`${clean(e.stack, { multiline: true })}\n`)
-      stopped('sandbox', why)
+      stopped('sandbox', why, [SANDBOX_ERROR])
       return EXIT.ERROR
     }
     session = result.session
@@ -272,7 +275,11 @@ export async function check(cmd, deps) {
     if (report?.target?.commit) out.note(`scanned commit ${report.target.commit} (${report.stats?.files ?? '?'} files)`)
 
     if (json) {
-      emit({ verdict: v.verdict, counts: v.counts, target: target.display, commit: report?.target?.commit ?? null, problems, findings: all })
+      // "error" means the tool could not look (no usable report); "incomplete" means it looked and some checks did not finish.
+      const noReport = !report || report.status !== 'ok'
+      const outcome = v.verdict === 'incomplete' && noReport ? 'error' : v.verdict
+      const reasons = [...all.filter(f => COVERAGE_GAPS.has(f.id)).map(f => f.id), ...(noReport ? [SANDBOX_ERROR] : []), ...(id.complete === false ? [ID_CHECK_FAILED] : [])]
+      emit({ verdict: v.verdict, outcome, commit: report?.target?.commit, tree: report?.target?.tree, scannerVersion: report?.scanner?.version, reasons, extra: { counts: v.counts, problems, findings: all } })
       return v.exitCode
     }
     if (cmd.command === 'scan') return v.exitCode

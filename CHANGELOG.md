@@ -25,6 +25,7 @@ Thanks to [@ChiefGyk3D](https://github.com/ChiefGyk3D), whose reports and pull r
 - **The "let in" line** reads `✔ LET IN  No known red flags. Running the project still runs its code.`
 - `bouncer` with no arguments, or a help flag in the middle of a scan command, is a usage error (exit 2) instead of exit 0.
 - `--json` prints exactly one JSON object on every path, including errors and `--dry-run` (the plan is in its `plan` field).
+- `--json` now prints the same envelope on every path: `schema` (1), `outcome` (`pass`, `warn`, `fail`, `incomplete` or `error`), `reason_codes` (stable strings), and `tree` and `scanner_version` next to `commit`. `incomplete` and `error` share exit code 2, and `outcome` tells them apart. Exit codes are unchanged. See [docs/json-output.md](docs/json-output.md).
 - The suggested pnpm command adds `--ignore-pnpmfile`. git-bouncer doesn't install automatically with an npm older than 11.10.
 - A kept sandbox (`--keep`) lasts at most an hour. The sandbox image is rebuilt when it is more than 14 days old, and `bouncer doctor` shows its tag, ID and build date.
 - After cloning a repo that has a `.gitattributes` file, line-ending and encoding conversion and filters stay off (in `.git/info/attributes`) until you turn them back on; git-bouncer tells you how.

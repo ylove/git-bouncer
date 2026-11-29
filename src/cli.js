@@ -6,7 +6,8 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { parseRepoUrl, validateRef, UsageError } from './url.js'
 import { EXIT } from './verdict.js'
-import { clean, safeJson } from './ui/sanitize.js'
+import { clean } from './ui/sanitize.js'
+import { jsonResult } from './json-result.js'
 import { createOutput } from './ui/output.js'
 import { createPrompter } from './ui/prompt.js'
 
@@ -201,7 +202,7 @@ export async function main(argv, { asGitSubcommand = false, stdout = process.std
       stderr.write(`bouncer: ${clean(e.message)}\n`)
       if (e.hint) stderr.write(`  ${clean(e.hint)}\n`)
       // --json promises one JSON object on every way out, so a script never reads "no output" as a result.
-      if (wantsJson(argv)) stdout.write(`${safeJson({ verdict: 'incomplete', stage: 'usage', error: e.message, findings: [] })}\n`)
+      if (wantsJson(argv)) stdout.write(`${jsonResult({ verdict: 'incomplete', outcome: 'error', target: null, extra: { stage: 'usage', error: e.message, findings: [] } })}\n`)
       return EXIT.ERROR
     }
     throw e
@@ -214,7 +215,7 @@ export async function main(argv, { asGitSubcommand = false, stdout = process.std
     case 'usage':
       // Nothing was asked for, so nothing was checked: the help goes to stderr and the exit code says so.
       stderr.write(`${HELP}\n`)
-      if (wantsJson(argv)) stdout.write(`${safeJson({ verdict: 'incomplete', stage: 'usage', error: 'no command given', findings: [] })}\n`)
+      if (wantsJson(argv)) stdout.write(`${jsonResult({ verdict: 'incomplete', outcome: 'error', target: null, extra: { stage: 'usage', error: 'no command given', findings: [] } })}\n`)
       return EXIT.ERROR
     case 'version':
       stdout.write(`${VERSION}\n`)
