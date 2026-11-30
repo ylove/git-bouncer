@@ -112,13 +112,19 @@ test('an unknown directive is a coverage gap; a header longer than git-bouncer r
   assert.notEqual(long.verdict, 'pass')
 })
 
-test('no floor for ordinary C# files, or a C#/F# script that pulls no NuGet package; a script that does is a .NET input', async () => {
+test('no floor for ordinary C# files; every C#/F# script is a .NET input, whether or not git-bouncer sees a NuGet package in it', async () => {
   for (const files of [
     { 'Util.cs': '// a comment\n/* a block\n   comment */\n#nullable enable\nnamespace X;\n' },
-    { 'build.csx': '#load "other.csx"\nConsole.WriteLine(1);\n', 'plot.fsx': 'printfn "hi"\n' },
   ]) {
     const r = await scan(files)
     assert.ok(!r.findings.some(f => f.id === DOTNET_FLOOR_ID), `${Object.keys(files)}: ${ids(r.findings)}`)
+  }
+  // 1.1.0 audit, D-02: a script's directives are read by its compiler's rules, not git-bouncer's, so a
+  // script with none that git-bouncer can see is still never PASS.
+  for (const files of [{ 'build.csx': '#load "other.csx"\nConsole.WriteLine(1);\n' }, { 'plot.fsx': 'printfn "hi"\n' }]) {
+    const r = await scan(files)
+    assert.ok(r.findings.some(f => f.id === DOTNET_FLOOR_ID), `${Object.keys(files)}: ${ids(r.findings)}`)
+    assert.equal(r.verdict, 'incomplete', ids(r.findings))
   }
   // A #: line after code counts too: where Roslyn's header ends isn't re-implemented, so any #: or #! line does.
   const late = await scan({ 'src/Program.cs': 'using System;\n#:package Acme.Helpers@6.6.6\nConsole.WriteLine(1);\n' }, feed)
@@ -227,9 +233,14 @@ test('round 3: any file starting with "#!" that has #: directives is an app, wha
     assert.ok(!r.findings.some(f => f.id === DOTNET_FLOOR_ID), `${name}: ${ids(r.findings)}`)
     assert.ok(!r.found, name)
   }
-  // "#!" must be the first two bytes, as the SDK checks: a #: line in a file that doesn't start with it isn't an app.
+  // "#!" must be the first two bytes for `dotnet run <file>`, but `dotnet run --file <file>` takes any file
+  // (1.1.0 audit, D-04): one with a #:package line and no "#!" is an app too, and its package is checked.
   const notFirst = await scan({ 'notes.txt': '\n#!/usr/bin/env dotnet\n#:package VS_Builder.MSBuildAnalyzer@1.0.0\n' })
-  assert.ok(!notFirst.findings.some(f => f.id === DOTNET_FLOOR_ID), ids(notFirst.findings))
+  assert.ok(notFirst.findings.some(f => f.id === DOTNET_FLOOR_ID), ids(notFirst.findings))
+  assert.ok(notFirst.findings.some(f => f.id === 'IOC-MATCH'), ids(notFirst.findings))
+  // "#:" comments that aren't SDK directives, with no "#!" either, are not an app.
+  const prose = await scan({ 'USAGE.txt': '#: Usage: tool [-h]\n#: package manager notes\n', 'README.md': 'x' })
+  assert.ok(!prose.findings.some(f => f.id === DOTNET_FLOOR_ID), ids(prose.findings))
 })
 
 // --- A free name another package sets: only in the same build (real-repo rescan: App-vNext/Polly) ------

@@ -32,8 +32,8 @@ import { openSync, fstatSync, readFileSync, readSync, closeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { foldPath } from '../paths.js'
-import { addDotnetFloor, isXcodeProjectFile } from './dotnet-floor.js'
-import { fileBasedHeader, nameAndVersion, propertyOf, scriptPackages, shebangApp } from './filebased.js'
+import { addDotnetFloor, isForeignProjectFile } from './dotnet-floor.js'
+import { fileBasedHeader, nameAndVersion, propertyOf, scriptPackages, cakePackages, notebookPackages, paketPackages, shebangApp, directiveApp, sniffHead } from './filebased.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
 import { coversMsbuild, msbuildExecSeverity, nugetRefNames, urlToProgram, MSBUILD_LOLBIN, FETCH_RUN } from './content.js'
 import { parseJsonc, stripJsonc } from './autorun.js'
@@ -66,6 +66,11 @@ const MAX_REDIRECTS = 5
 const MAX_FUNCTION_DEPTH = 16 // property functions inside property functions
 const MAX_EXPANSION_CHARS = 64 * 1024 * 1024 // characters one world's expansions may produce in all (a property that doubles itself 3,000 times)
 const MAX_IMPORT_PASSES = 64 // re-reads of every file after its imports changed what a property means
+const MAX_PROPERTY_DEPTH = 200 // properties defined through properties (P0 = $(P1), P1 = $(P2), ...): past this, a gap, not a stack overflow
+const DEEP_PROPERTIES = `properties are defined through more than ${MAX_PROPERTY_DEPTH} other properties, which git-bouncer does not work out`
+const MAX_SEARCH = 2_000_000 // file names tested against wildcard paths, per repo and for all packages together
+const MAX_REPO_TEXT = 64 * 1024 * 1024 // bytes of MSBuild files parsed from the repo, in all
+const MAX_REPO_ELEMENTS = 1_000_000 // XML elements kept from the repo's MSBuild files, in all
 
 // Unverified packages whose analyzers and build files are well known and expected. Only trusted when
 // nothing in them looks dangerous, and only as downloaded from nuget.org. Additions need a reason.
@@ -92,7 +97,12 @@ const SOLUTION_FILE = /\.(sln|slnx|slnf)$/
 const SOLUTION_FOLDER_GUID = '2150e333-8fdc-42a3-9474-1a3956d46de8' // a .sln "folder", not a project
 // Imported automatically or by projects: .props/.targets, shared-project .projitems, and the
 // <project>.user file Microsoft.Common.targets imports after the project.
-const IMPORT_FILE = /\.(props|targets|projitems)$|\.[^./]*proj\.user$/
+const IMPORT_FILE = /\.(props|targets|projitems|tasks)$|\.[^./]*proj\.user$/
+// NuGet reads packages.<ProjectName>.config for <ProjectName>.csproj, in preference to packages.config
+// (NuGet.targets, PackagesConfigPath; 1.1.0 audit, D-04).
+const PACKAGES_CONFIG = /^packages\.(.+\.)?config$/
+const PAKET_FILE = /^paket\.(dependencies|lock|references|local)$/
+const SCRIPT_EXT = new Set(['.csx', '.fsx', '.fsscript', '.cake', '.dib', '.ipynb'])
 
 // Build-time behavior that downloads or launches something: one pattern set with content.js's MSBUILD-EXEC.
 const downloads = s => FETCH_RUN.test(s) || urlToProgram(s)
@@ -487,6 +497,7 @@ class Expander {
     this.stack = new Set()
     this.depth = 0
     this.spent = 0
+    this.deep = false
   }
 
   ref(name, file, self) {
@@ -504,6 +515,9 @@ class Expander {
   property(name) {
     if (this.memo.has(name)) return this.memo.get(name)
     if (this.stack.has(name) || this.spent > MAX_EXPANSION_CHARS) return OPAQUE() // A refers to B refers to A, or the budget is spent
+    // A chain of definitions longer than any build writes (1.1.0 audit, D-06: 1,000 of them overflowed the
+    // stack and took the whole scan with it). Not worked out, so whatever uses it is a coverage gap.
+    if (this.stack.size >= MAX_PROPERTY_DEPTH) { this.deep = true; return OPAQUE() }
     const defs = this.defs.get(name) ?? []
     let base = WELL_KNOWN.get(name)
     if (base === undefined && this.kind === 'repo' && /^pkg[a-z0-9_]+$/.test(name)) base = `${PKGVAR}${name.slice(3)}`
@@ -935,7 +949,9 @@ function makeDoc(rel, key, bytes) {
   const p = parseXml(d.text, { msbuild: true })
   const doc = { rel, key, text: d.text, root: p.root, error: p.error, flat: p.root ? checkText(p.root) : '' }
   const ix = { props: [], items: [], itemDefs: [], tasks: [], usingTasks: [], targets: [], imports: [], sdks: [], projects: [], importish: [] }
+  let elements = 0
   for (const el of descendants(p.root)) {
+    elements++
     const parent = el.parent?.local
     if (parent === 'propertygroup') {
       ix.props.push(el)
@@ -955,6 +971,7 @@ function makeDoc(rel, key, bytes) {
     }
   }
   doc.ix = ix
+  doc.elements = elements
   return doc
 }
 
@@ -991,7 +1008,62 @@ function makeWorld(opts) {
   world.newExpander = () => new Expander(world.defs, world.kind, {
     items: world.items, solutionDirs: world.solutionDirs, isProject: world.isProject, fileAbove: (name, start) => fileAbove(world, name, start), outer: world.outer,
   })
+  if (world.index) addSearch(world)
   return world
+}
+
+/**
+ * find(rel) and filesUnder(rel) over a world's file index (`index`: lookup key -> the world's keys for it,
+ * `keyOf`: a path's lookup key), with a budget (1.1.0 audit, D-08: every wildcard path was matched against
+ * every file, with no limit, so a few thousand of each took minutes). A wildcard is tested only against
+ * files with its extension, each distinct one once, and `search.left` counts the names tested; when it runs
+ * out, later wildcards match nothing and the world has a gap. Folder listings come from a sorted list.
+ */
+function addSearch(world) {
+  const { index, keyOf } = world
+  world.search ??= { left: MAX_SEARCH }
+  const cache = new Map()
+  let all = null
+  let byExt = null
+  let sorted = null
+  let told = false
+  const spent = () => {
+    if (!told) world.gaps.push('the build files name more wildcard paths than git-bouncer follows, so not every file they import was read')
+    told = true
+    return []
+  }
+  const extOf = name => { const base = name.slice(name.lastIndexOf('/') + 1); const dot = base.lastIndexOf('.'); return dot === -1 ? '' : base.slice(dot) }
+  world.find = rel => {
+    if (!/[*?]/.test(rel)) return index.get(keyOf(rel)) ?? []
+    if (cache.has(rel)) return cache.get(rel)
+    if (world.search.left <= 0) return spent()
+    all ??= [...index.keys()]
+    // The literal end of the pattern's last segment ("*.targets" -> ".targets"): only names with that extension can match.
+    const last = foldPath(rel).split('/').at(-1)
+    const tail = last.slice(Math.max(last.lastIndexOf('*'), last.lastIndexOf('?')) + 1)
+    let candidates = all
+    if (tail.includes('.')) {
+      if (!byExt) { byExt = new Map(); for (const f of all) { const e = extOf(f); if (!byExt.has(e)) byExt.set(e, []); byExt.get(e).push(f) } }
+      candidates = byExt.get(extOf(tail)) ?? []
+    }
+    world.search.left -= candidates.length + 1
+    const m = globMatcher(rel)
+    const out = candidates.filter(m).flatMap(f => index.get(f))
+    cache.set(rel, out)
+    return out
+  }
+  world.filesUnder = rel => {
+    if (world.search.left <= 0) return spent()
+    sorted ??= [...index.keys()].sort()
+    const pre = `${keyOf(rel)}/`
+    let lo = 0
+    let hi = sorted.length
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (sorted[mid] < pre) lo = mid + 1; else hi = mid }
+    const out = []
+    for (let i = lo; i < sorted.length && sorted[i].startsWith(pre); i++) for (const k of index.get(sorted[i])) out.push(k)
+    world.search.left -= out.length + 1
+    return out
+  }
 }
 
 /**
@@ -1142,9 +1214,18 @@ function loadWorld(world, entries) {
       world.full = true
       return null
     }
+    // The repo's MSBuild files together, under a memory budget (1.1.0 audit, D-09: sixteen 15 MiB project
+    // files, one blob in git, used up the scanner's memory). Past it, files are not read, and that is a gap.
+    if (world.text && (world.text.bytes <= 0 || world.text.elements <= 0)) {
+      if (!world.text.told) world.gaps.push(`the MSBuild files are larger together than git-bouncer reads (${size(MAX_REPO_TEXT)}, ${MAX_REPO_ELEMENTS.toLocaleString('en-US')} elements), so some were not read`)
+      world.text.told = true
+      world.loaded.set(key, 'error')
+      return null
+    }
     const r = world.read(key)
     if (r.error) { world.loaded.set(key, 'error'); world.gaps.push(`${key} could not be read (${r.error})`); return null }
     const doc = makeDoc(r.rel, key, r.buf)
+    if (world.text) { world.text.bytes -= r.buf.length; world.text.elements -= doc.elements }
     if (how === 'value' && !looksLikeProject(doc)) { world.loaded.set(key, 'dropped'); return null }
     world.loaded.set(key, 'doc')
     if (doc.error) world.gaps.push(`${r.rel} is not valid XML (${doc.error}), so it was only partly checked`)
@@ -2109,6 +2190,13 @@ export function entryName(name) {
   return out.join('/')
 }
 
+/** Is this entry name (one reading of it) the package's manifest to NuGet? %XX unescaped, nothing else changed. */
+function isNugetManifestName(name) {
+  let s = String(name)
+  if (s.includes('%')) { try { s = decodeURIComponent(s) } catch { s = s.replace(/%([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(Number.parseInt(h, 16))) } }
+  return !/[\\/]/.test(s) && /\.nuspec$/i.test(s)
+}
+
 /**
  * A package path as a lookup key: folded like the file system folds names, and with trailing dots and
  * spaces dropped from each folder and file name, as Windows drops them when NuGet extracts the package
@@ -2141,7 +2229,8 @@ export function inspectPackage(buf, id, version, ioc, { extra = [], budget = nul
     const z = openZip(buf, { maxEntryBytes: MAX_PACKAGE_TEXT, maxTotalBytes: PACKAGE_TEXT_BUDGET })
     const byFold = new Map() // lookup key -> keys
     const byKey = new Map() // key -> {entry, norm}
-    let nuspec = null
+    const manifests = [] // entries NuGet takes as the package's .nuspec
+    const lookalikes = [] // entries that are one only under git-bouncer's wider reading of names
     const entries = []
     for (const e of z.entries) {
       // Every reading of the name (UTF-8, CP437: round 2, H7) is registered, and classified.
@@ -2162,7 +2251,7 @@ export function inspectPackage(buf, id, version, ioc, { extra = [], budget = nul
           iocFindings.push({ id: 'IOC-MATCH', severity: 'critical', evidence: `${id} ${version}: ${norm}`.slice(0, 240),
             title: `NuGet package ${id} contains a file named in ${c.campaign} reporting`, detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${c.source}` })
         }
-        if (parts.length === 1 && fileName.endsWith('.nuspec')) nuspec ??= e
+        if (parts.length === 1 && fileName.endsWith('.nuspec') && !lookalikes.includes(e)) lookalikes.push(e)
         if (parts[0] === 'analyzers' && fileName.endsWith('.dll') && !analyzers.includes(norm)) analyzers.push(norm)
         if (BUILD_FOLDERS.has(parts[0]) && /\.(props|targets)$/.test(fileName)) build = true
         else if (parts[0] === 'tools' && /^(init|install|uninstall)\.ps1$/.test(fileName)) script = true
@@ -2178,29 +2267,50 @@ export function inspectPackage(buf, id, version, ioc, { extra = [], budget = nul
         scripts.push({ file: norms[0], dangerous: Boolean(hit), evidence: hit ? hit[0] : '' })
       }
     }
-    if (nuspec === null) return { error: 'the package has no .nuspec' }
-    const spec = parseXml(decodeXml(z.read(nuspec)).text)
-    if (spec.error) return { error: `its .nuspec is not valid XML (${spec.error})` }
+    // NuGet's manifest is the one entry whose name, %XX-unescaped and otherwise as written, has no slash and
+    // ends in ".nuspec" in any ASCII case (PackageHelper.IsManifest); two of them and it refuses the package.
+    // git-bouncer reads names more widely ("a.nuspec.", "x/../a.nuspec", a long s), and used to take the first
+    // such entry: a decoy placed first hid the real manifest's dependencies (1.1.0 audit, D-05). Now NuGet's
+    // choice is read, and every look-alike too, with a gap.
+    for (const e of z.entries) {
+      if ((e.names ?? [e.name]).some(isNugetManifestName)) manifests.push(e)
+    }
+    if (manifests.length > 1) return { error: 'the package has more than one .nuspec, which NuGet refuses' }
+    const extraManifests = lookalikes.filter(e => !manifests.includes(e))
+    if (!manifests.length && !extraManifests.length) return { error: 'the package has no .nuspec' }
+    if (extraManifests.length) gaps.push(`it has ${manifests.length ? 'more than one file' : 'a file'} that could be read as its .nuspec (${extraManifests.slice(0, 3).map(e => e.name.slice(0, 40)).join(', ')}); the dependencies of every one were followed`)
     const deps = []
-    for (const el of descendants(spec.root)) {
-      if (el.local !== 'dependency') continue
-      // NuGet reads the exact-case id and version attributes. Two spellings of one (ID= and id=) are both
-      // followed, and reported: a package has no reason to write them twice (round 2, H4).
-      const ids = attrAll(el, 'id')
-      const versions = attrAll(el, 'version')
-      if (ids.length > 1 || versions.length > 1) gaps.push(`its .nuspec has a dependency with the same attribute written twice in different case (${ids.concat(versions).join(', ').slice(0, 80)})`)
-      for (const depId of ids) if (NUGET_ID.test(depId)) for (const v of versions.length ? versions : ['']) deps.push([depId, v])
+    const depKeys = new Set()
+    for (const nuspec of [...manifests, ...extraManifests.slice(0, 8)]) {
+      const spec = parseXml(decodeXml(z.read(nuspec)).text)
+      if (spec.error) {
+        if (nuspec === manifests[0] || !manifests.length) return { error: `its .nuspec is not valid XML (${spec.error})` }
+        continue
+      }
+      for (const el of descendants(spec.root)) {
+        if (el.local !== 'dependency') continue
+        // NuGet reads the exact-case id and version attributes. Two spellings of one (ID= and id=) are both
+        // followed, and reported: a package has no reason to write them twice (round 2, H4).
+        const ids = attrAll(el, 'id')
+        const versions = attrAll(el, 'version')
+        if (ids.length > 1 || versions.length > 1) gaps.push(`its .nuspec has a dependency with the same attribute written twice in different case (${ids.concat(versions).join(', ').slice(0, 80)})`)
+        for (const depId of ids) {
+          // A name git-bouncer can't ask nuget.org for (NuGet's own grammar allows letters of any script) is a
+          // dependency that was not followed: a gap, not silence (1.1.0 audit, D-13).
+          if (!NUGET_ID.test(depId)) { gaps.push(`its .nuspec names a dependency git-bouncer could not look up (${depId.slice(0, 60)})`); continue }
+          for (const v of versions.length ? versions : ['']) {
+            const k = `${depId}\u0000${v}`
+            if (!depKeys.has(k)) { depKeys.add(k); deps.push([depId, v]) }
+          }
+        }
+      }
     }
     const extraKeys = []
     for (const p of extra) for (const k of byFold.get(pkgKey(entryName(p))) ?? []) extraKeys.push(k)
 
     const world = makeWorld({
       kind: 'package', gaps, maxDocs: MAX_PACKAGE_DOCS, id, version: parseVersion(version)?.norm ?? String(version).toLowerCase(), outer,
-      find: rel => {
-        if (/[*?]/.test(rel)) { const m = globMatcher(rel); return [...byFold.keys()].filter(m).flatMap(f => byFold.get(f)) }
-        return byFold.get(pkgKey(rel)) ?? []
-      },
-      filesUnder: rel => { const pre = `${pkgKey(rel)}/`; return [...byFold.keys()].filter(f => f.startsWith(pre)).flatMap(f => byFold.get(f)) },
+      index: byFold, keyOf: pkgKey, search: budget?.search,
       read: key => {
         const hit = byKey.get(key)
         if (!hit) return { error: 'not in the package' }
@@ -2216,6 +2326,7 @@ export function inspectPackage(buf, id, version, ioc, { extra = [], budget = nul
     world.ex = loadWorld(world, unique(extrasOnly ? extraKeys : entries.concat(extraKeys)))
     for (const doc of world.docs) textHits(doc.text, doc.rel)
     const a = analyzeWorld(world, world.ex)
+    if (world.ex.deep) gaps.push(DEEP_PROPERTIES)
     for (const x of a.analyzers) analyzers.push(`${x.doc.rel}: ${x.include}`)
     // Files this package imports from other packages (or other versions of itself) in NuGet's package folder.
     const pkgImports = []
@@ -2375,44 +2486,59 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   for (const f of byFold.keys()) {
     for (let i = f.lastIndexOf('/'); i > 0; i = f.lastIndexOf('/', i - 1)) { const d = f.slice(0, i); if (dirs.has(d)) break; dirs.add(d) }
   }
-  const byKind = { project: [], imports: [], packagesConfig: [], lock: [], nugetConfig: [], globalJson: [], tools: [], rsp: [], solution: [] }
+  const byKind = { project: [], imports: [], packagesConfig: [], lock: [], nugetConfig: [], globalJson: [], tools: [], rsp: [], solution: [], paket: [] }
+  const classified = new Set()
   for (const rel of files) {
     const base = path.posix.basename(foldPath(rel))
+    let kind = null
     if (PROJECT_FILE.test(base)) {
-      // Xcode's project.pbxproj (an OpenStep property list in every iOS and React Native repo) isn't one.
-      if (!(base.endsWith('.pbxproj') && isXcodeProjectFile(path.join(root, rel)))) byKind.project.push(rel)
-    } else if (SOLUTION_FILE.test(base)) byKind.solution.push(rel)
-    else if (IMPORT_FILE.test(base)) byKind.imports.push(rel)
-    else if (base === 'packages.config') byKind.packagesConfig.push(rel)
-    else if (base === 'packages.lock.json') byKind.lock.push(rel)
-    else if (base === 'nuget.config') byKind.nugetConfig.push(rel)
-    else if (base === 'global.json') byKind.globalJson.push(rel)
-    else if (base === 'dotnet-tools.json') byKind.tools.push(rel)
-    else if (base === 'directory.build.rsp') byKind.rsp.push(rel)
+      // Xcode's project.pbxproj (an OpenStep property list in every iOS and React Native repo) and RStudio's
+      // .Rproj aren't MSBuild projects.
+      if (!isForeignProjectFile(base, path.join(root, rel))) kind = 'project'
+    } else if (SOLUTION_FILE.test(base)) kind = 'solution'
+    else if (IMPORT_FILE.test(base)) kind = 'imports'
+    else if (PACKAGES_CONFIG.test(base)) kind = 'packagesConfig'
+    else if (base === 'packages.lock.json') kind = 'lock'
+    else if (base === 'nuget.config') kind = 'nugetConfig'
+    else if (base === 'global.json') kind = 'globalJson'
+    else if (base === 'dotnet-tools.json') kind = 'tools'
+    else if (base === 'directory.build.rsp') kind = 'rsp'
+    else if (PAKET_FILE.test(base)) kind = 'paket'
+    if (kind) { byKind[kind].push(rel); classified.add(rel) }
   }
   // .NET 10 file-based apps: a .cs file with `#:` directives (or `#!`) at the top is a project of its own
   // (1.1.0 release audit). Its header is read here and turned into a virtual project below.
   const apps = []
+  let sniffed = 0
   for (const rel of files) {
-    if (path.posix.extname(foldPath(rel)) === '.cs') {
+    const ext = path.posix.extname(foldPath(rel))
+    if (ext === '.cs') {
       const h = fileBasedHeader(path.join(root, rel))
       if (h && (h.directives.length || h.capped)) apps.push({ rel, ...h })
       continue
     }
-    // Any other file the SDK takes as an entry point: it starts with "#!", and has #: directives (`dotnet run
-    // tool` with no extension; release audit round 3).
-    const h = shebangApp(path.join(root, rel))
+    if (classified.has(rel) || SCRIPT_EXT.has(ext)) continue
+    const abs = path.join(root, rel)
+    const s = sniffHead(abs)
+    // An MSBuild file under any other name (`dotnet msbuild buildfile`): read like an import (audit, D-11).
+    if (s.project) { byKind.imports.push(rel); sniffed++; continue }
+    // Any other file the SDK takes as an entry point: it starts with "#!" and has #: directives (`dotnet run
+    // tool` with no extension; release audit round 3), or has #: directives and is named with --file (D-04).
+    const h = s.shebang ? shebangApp(abs) : s.directives ? directiveApp(abs) : null
     if (h) apps.push({ rel, ...h })
   }
-  // C# and F# scripts that restore NuGet packages (`#r "nuget: Id, 1.0"`, `#load "nuget: ..."`).
+  // C# and F# scripts (`#r "nuget: Id, 1.0"`, `#load "nuget: ..."`), Cake scripts (`#addin nuget:?package=Id`)
+  // and .NET notebooks: every one is a .NET input, and the packages they name are read below. A Jupyter
+  // notebook counts only when it names one (most are Python).
   const scripts = []
   for (const rel of files) {
     const ext = path.posix.extname(foldPath(rel))
-    if (ext !== '.csx' && ext !== '.fsx') continue
-    const sp = scriptPackages(path.join(root, rel))
-    if (sp.uses) scripts.push({ rel, ...sp })
+    if (!SCRIPT_EXT.has(ext)) continue
+    const abs = path.join(root, rel)
+    const sp = ext === '.cake' ? cakePackages(abs) : ext === '.dib' || ext === '.ipynb' ? notebookPackages(abs, ext) : scriptPackages(abs)
+    if (sp.uses || ext !== '.ipynb') scripts.push({ rel, ...sp })
   }
-  const found = byKind.project.length + byKind.packagesConfig.length + byKind.tools.length + byKind.solution.length + apps.length + scripts.length > 0
+  const found = byKind.project.length + byKind.packagesConfig.length + byKind.tools.length + byKind.solution.length + byKind.paket.length + apps.length + scripts.length + sniffed > 0
   // Never PASS a .NET repo (dotnet-floor.js): its own name check over this listing, plus `found`.
   addDotnetFloor(findings, files, { root, found })
   // Not a .NET repo. (A walk that hit its cap here is already SCAN-TRUNCATED from the content checks,
@@ -2422,7 +2548,6 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   }
 
   // 1. The repo's MSBuild files, and every file they import.
-  const globs = new Map()
   const projectSet = new Set(byKind.project)
   let projectDirsCache = null
   const repo = makeWorld({
@@ -2434,13 +2559,8 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
       return projectDirsCache.dirs
     },
     projectSet,
-    find: rel => {
-      if (!/[*?]/.test(rel)) return byFold.get(foldPath(rel)) ?? []
-      // Every match: the document cap (a gap) is what bounds how many are read (round 2, L2).
-      if (!globs.has(rel)) { const m = globMatcher(rel); globs.set(rel, [...byFold.keys()].filter(m).flatMap(f => byFold.get(f))) }
-      return globs.get(rel)
-    },
-    filesUnder: rel => { const pre = `${foldPath(rel)}/`; return [...byFold.keys()].filter(f => f.startsWith(pre)).flatMap(f => byFold.get(f)) },
+    // find and filesUnder come from this index (addSearch): every match of a wildcard, under a budget.
+    index: byFold, keyOf: foldPath, text: { bytes: MAX_REPO_TEXT, elements: MAX_REPO_ELEMENTS, told: false },
     read: rel => { const r = readBytes(path.join(root, rel)); return r.error ? r : { rel, buf: r.buf } },
     peek: rel => peekFile(path.join(root, rel)),
     readText: rel => { const r = readBytes(path.join(root, rel)); return r.buf ? decodeMsbuild(r.buf).text : null },
@@ -2547,6 +2667,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   repo.ex = loadWorld(repo, unique([...projectSet, ...byKind.imports]))
   const ex = repo.ex
   const analysis = analyzeWorld(repo, ex)
+  if (ex.deep) gaps.push(DEEP_PROPERTIES)
   repoFindings(repo, analysis, findings)
 
   const refs = [] // {id, spec, file, kind, hash?, sdk?}
@@ -2670,9 +2791,28 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
 
   // C# and F# scripts: `#r "nuget: Id, 1.0"` (and `#load "nuget: ..."`) restores NuGet packages when the
   // script runs or an editor opens it. Their packages go through the same checks (release audit round 2, M2).
+  const scriptFeeds = []
   for (const sp of scripts) {
     if (sp.capped) gaps.push(`${sp.rel} is larger than git-bouncer reads for NuGet references (${HEADER_LINES_SHOWN})`)
+    // A directive that could not be read to the end is a gap, never silence (1.1.0 audit, D-02).
+    for (const m of sp.unread) gaps.push(`${sp.rel}: ${m}`)
+    for (const src of sp.sources) {
+      scriptFeeds.push(src)
+      gaps.push(`${sp.rel} adds a package source (${src.slice(0, 80)}); only nuget.org's copies of its packages were inspected`)
+    }
     for (const p of sp.packages) addRef(p.id, p.version === null ? [] : [p.version], sp.rel, 'PackageReference', LITERAL)
+  }
+  // Paket (paket.dependencies, paket.lock): the locked versions are checked like any reference, the names
+  // without a version against the known-bad list. What Paket takes from git, GitHub or http isn't read.
+  const nameRefs = []
+  for (const rel of byKind.paket) {
+    const pk = paketPackages(path.join(root, rel), path.posix.basename(foldPath(rel)))
+    gaps.push(`${rel}: Paket resolves packages for this repo; git-bouncer reads the NuGet names and locked versions it lists, not everything Paket can fetch`)
+    if (pk.capped) gaps.push(`${rel} is larger than git-bouncer reads (${HEADER_LINES_SHOWN})`)
+    for (const p of pk.packages) {
+      if (p.version !== null && parseVersion(p.version)) addRef(p.id, [`[${p.version}]`], rel, 'paket', LITERAL)
+      else if (NUGET_ID.test(p.id)) nameRefs.push({ id: p.id, file: rel })
+    }
   }
   for (const rel of byKind.packagesConfig) {
     const t = repo.readConfig(rel)
@@ -2806,7 +2946,7 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     findings.add({ id: 'IOC-MATCH', severity: 'critical', file, evidence: `NuGet package: ${name}`, title: `References a known-malicious NuGet package (${c.campaign})`,
       detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${c.source}` })
   }
-  for (const r of [...refs, ...toolRefs]) iocRef(r.file, r.id)
+  for (const r of [...refs, ...toolRefs, ...nameRefs]) iocRef(r.file, r.id)
   // Files that aren't valid XML: the names in their raw text, the way 1.0's text match found them.
   for (const doc of repo.docs) if (doc.error) for (const name of nugetRefNames(doc.text)) iocRef(doc.rel, name)
 
@@ -2828,13 +2968,16 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
   }
 
   const missing = []
+  // Packages nuget.org doesn't serve, with the lowest version their reference allows: still sent to OSV
+  // (deleted malware keeps its advisory), wherever the reference came from (1.1.0 audit, D-14).
+  const missingForOsv = []
   const floating = []
   const packages = new Map() // 'id@version' -> Promise<{id, version, buf hash, result} | null>
   const reported = new Set()
   const sdkKeys = new Set()
   const hookFindings = new Map()
   const iocDeps = new Set()
-  const budget = { left: limits.inspectBytes }
+  const budget = { left: limits.inspectBytes, search: { left: MAX_SEARCH } }
   let capped = false
   // Which package each request resolved to, and which requests each package made: see crossCheck.
   const askKey = q => `${q.id.toLowerCase()}|${q.spec}|${q.hash ?? ''}|${q.sdk}`
@@ -2915,10 +3058,14 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
             if (!got || got.missing) {
               const list = await listVersions(q.id.toLowerCase())
               const v = list ? pickVersion(list, range) : null
-              if (!v) { missing.push(`${q.id} ${q.spec || '(any version)'}${q.via ? ` (needed by ${q.via})` : ` (${q.file})`}`); return }
+              if (!v) {
+                missing.push(`${q.id} ${q.spec || '(any version)'}${q.via ? ` (needed by ${q.via})` : ` (${q.file})`}`)
+                if (range.kind === 'range' && range.min) missingForOsv.push([q.id, range.min.norm])
+                return
+              }
               got = await fetchPackage(q.id, v.norm)
               if (got === null) return
-              if (got.missing) { missing.push(`${q.id} ${v.norm} (listed by nuget.org but not downloadable)`); return }
+              if (got.missing) { missing.push(`${q.id} ${v.norm} (listed by nuget.org but not downloadable)`); missingForOsv.push([q.id, v.norm]); return }
             }
             if (q.hash && got.hash !== null && got.hash !== q.hash) {
               findings.add({ id: 'DEP-INTEGRITY-MISMATCH', severity: 'critical', file: q.file, evidence: `${q.id} ${got.version}`,
@@ -3129,17 +3276,19 @@ export async function dotnetChecks(root, findings, { fetch: fetchImpl = globalTh
     if (r && !r.missing) osvAdd(r.id, r.version)
   }
   for (const r of refs) { const g = directGuess(parseRange(r.spec) ?? {}); if (g) osvAdd(r.id, g.norm) }
+  for (const [id, v] of missingForOsv) osvAdd(id, v)
   for (const t of toolRefs) { const v = parseVersion(t.version); if (v) osvAdd(t.id, v.norm) }
   let osvLockfile = null
   let dir = null
   if (forOsv.length) {
     dir = await mkdtemp(path.join(tmpdir(), 'bouncer-nuget-'))
-    const groups = {}
+    // No prototype: a package named __proto__ or constructor is a key like any other (1.1.0 audit, D-12).
+    const groups = Object.create(null)
     for (const [id, version] of forOsv) {
       // One version of a name per group, so several versions of one package all fit.
       let i = 0
       while (groups[`resolved${i}`]?.[id]) i++
-      groups[`resolved${i}`] ??= {}
+      groups[`resolved${i}`] ??= Object.create(null)
       groups[`resolved${i}`][id] = { type: 'Direct', resolved: version }
     }
     osvLockfile = path.join(dir, 'packages.lock.json')
