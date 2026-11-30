@@ -127,7 +127,9 @@ function oneEditKind(suspect, known) {
 // MATCH RULES. "Length" is the well-known name's length without separators.
 //   1-3 letters   never compared: too many real names are one letter apart ("vue", "aws", "npm")
 //   4             only look-alike characters count ("ub3r")
-//   5-7           also one extra, missing or swapped letter ("vercell", "gogle", "goolge")
+//   5-7           also one extra, missing or swapped letter ("vercell", "gogle", "goolge"), and one letter
+//                 changed for a similar-looking one ("gooqle", "githuh", "nodeis"): kind "near", which the
+//                 ID check only reports for an account that is new or whose age it couldn't check
 //   8-11          also one changed letter ("micrasoft")
 //   12 and more   also two edits ("modelcontextptorocol"): in a long name, two slips are easy to miss
 // Brand stems (rule 3) need at least MIN_STEM_LENGTH letters on both sides.
@@ -140,13 +142,26 @@ const TWO_EDIT_LENGTH = 12
 export const DISGUISE_KINDS = Object.freeze(['separators', 'characters'])
 /** Kinds that could be an honest typo or a different real name. */
 export const TYPO_KINDS = Object.freeze(['extra', 'missing', 'swapped', 'changed', 'two-edits'])
+/** One similar-looking letter changed in a short name: weak on its own, so only shown with a young account. */
+export const NEAR_KIND = 'near'
+
+// Letters that are easy to misread for each other at a glance (as skeleton characters: i and 1 are "l").
+// Vowels are left out on purpose: "discard" is not "discord". Any other single changed letter in a short
+// name is usually a different word too ("ample" isn't "apple").
+const SIMILAR_LETTERS = new Set(['gq', 'bh', 'uv', 'jl', 'mn', 'vy'].flatMap(p => [p, p[1] + p[0]]))
+function similarLetterChanged(suspect, known) {
+  let i = 0
+  while (suspect[i] === known[i]) i++
+  return SIMILAR_LETTERS.has(suspect[i] + known[i])
+}
 
 function typoMatch(suspect, known, k) {
   if (suspect[0] !== known[0]) return null
   const d = editDistance(suspect, known)
   if (d === 1) {
     const kind = oneEditKind(suspect, known)
-    return kind !== 'changed' || k.loose.length >= CHANGED_LETTER_LENGTH ? { match: k.name, kind } : null
+    if (kind !== 'changed' || k.loose.length >= CHANGED_LETTER_LENGTH) return { match: k.name, kind }
+    return similarLetterChanged(suspect, known) ? { match: k.name, kind: NEAR_KIND } : null
   }
   return d === 2 && k.loose.length >= TWO_EDIT_LENGTH ? { match: k.name, kind: 'two-edits' } : null
 }
@@ -160,6 +175,7 @@ function typoMatch(suspect, known, k) {
  *     characters  in look-alike characters, maybe separators too (micr0s0ft, rnicrosoft, m1crosoft-official)
  *     extra / missing / swapped / changed / two-edits   typo-style edits after look-alike characters
  *     stem        the same brand with a company-sounding word added or removed (microsoft-official, mistral)
+ *     near        a short name with one letter changed for a similar-looking one (gooqle, githuh)
  */
 export function createMatcher(knownNames) {
   const known = [...knownNames].map(name => {
@@ -178,15 +194,20 @@ export function createMatcher(knownNames) {
     const stSkeleton = skeleton(st)
     let typo = null
     let brand = null
+    let near = null
     for (const k of known) {
       if (k.loose.length < MIN_LENGTH) continue
       if (full === k.skeleton) return { match: k.name, kind: l === k.loose ? 'separators' : 'characters' }
-      if (!typo && k.loose.length >= TYPO_LENGTH) typo = typoMatch(chars, k.chars, k) ?? (written ? typoMatch(full, k.skeleton, k) : null)
+      if (!typo && k.loose.length >= TYPO_LENGTH) {
+        const found = typoMatch(chars, k.chars, k) ?? (written ? typoMatch(full, k.skeleton, k) : null)
+        if (found?.kind === NEAR_KIND) near ??= found
+        else typo = found
+      }
       if (st.length >= MIN_STEM_LENGTH && k.stem.length >= MIN_STEM_LENGTH && stSkeleton === k.stemSkeleton) {
         if (st !== k.stem) return { match: k.name, kind: 'characters' } // a disguised brand plus a word
         brand ??= { match: k.name, kind: 'stem' }
       }
     }
-    return typo ?? brand
+    return typo ?? brand ?? near
   }
 }
