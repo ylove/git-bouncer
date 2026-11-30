@@ -28,6 +28,18 @@ npm trusted publishers are configured on a package that already exists, so the v
 
 After that, a release is: version-bump PR → tag → approve the workflow → approve the staged version with 2FA. No token exists anywhere.
 
+**Status:** steps 2 and 3 have not been done yet. Releases through 1.1.1 were staged with the `NPM_TOKEN` environment secret. Until they are done, treat that token as a credential that could stage (and, depending on its settings on npmjs.com, publish) a version.
+
+## Before you approve a staged version (every release)
+
+The approval with 2FA is the one step an attacker with a stolen GitHub credential cannot do, so make it count:
+
+1. Only approve a stage you started yourself, minutes ago, from a tag you pushed.
+2. In a clean clone at the tag, run `npm pack --ignore-scripts` and compare its integrity (`npm pack --json` prints it) with the staged version's. They must be identical: the build is reproducible.
+3. Then approve.
+
+The release workflow also waits for every required check (`CI green`, both CodeQL jobs, zizmor and the rest) to pass on the tagged commit, and refuses to build otherwise. Like the "tag must be on main" check, that lives in the tagged commit's own workflow file, so it guards against releasing by mistake, not against someone who can push a tag with a different workflow.
+
 The release workflow also refuses a tag that points at a commit not on `main`, and a ruleset protects `v*` tags from being moved or deleted.
 
 ## Verifying a release

@@ -88,7 +88,7 @@ The **ID check** (look-alike owners, account age and more) runs on your machine 
 
 ## Dependencies
 
-Known-malware and known-vulnerability lookups use [osv-scanner](https://github.com/google/osv-scanner) with git-bouncer's own config file and `--no-resolve`. Lockfiles (`package-lock.json`, `yarn.lock`, `Cargo.lock`, `poetry.lock`, ...) list the full tree, so nothing is lost. Manifest-only ecosystems (`pom.xml`, `requirements.txt` without pins, `build.gradle`) are matched on the versions they **declare**: transitive dependencies are not resolved, because resolving them means downloading metadata from wherever the manifest says (a `pom.xml` `<repositories>` URL or parent POM), which would let the repo steer the sandbox at a server of its choosing.
+Known-malware and known-vulnerability lookups use [osv-scanner](https://github.com/google/osv-scanner) with git-bouncer's own config file and `--no-resolve`. Lockfiles (`package-lock.json`, `yarn.lock`, `Cargo.lock`, `poetry.lock`, ...) list the full tree, so nothing is lost. Manifest-only ecosystems (`pom.xml`, `requirements.txt`) are matched on the versions they **declare**: transitive dependencies are not resolved, because resolving them means downloading metadata from wherever the manifest says (a `pom.xml` `<repositories>` URL or parent POM), which would let the repo steer the sandbox at a server of its choosing.
 
 | ID | Severity | What it means |
 |---|---|---|
@@ -188,7 +188,43 @@ The `.NET` coverage gaps (`DEP-NUGET-UNRESOLVED`, `DEP-NUGET-MISSING`, `DEP-NUGE
 | `DEP-NUGET-MISSING` | medium | nuget.org has no matching version of a referenced package. It comes from another feed, was never published, or was deleted (nuget.org deletes malicious packages). It wasn't inspected, though its name and version still went to the known-malware checks. A coverage gap: the result is incomplete. |
 | `DEP-NUGET-INCOMPLETE` | medium | Part of the .NET check couldn't finish: nuget.org was unreachable, a download failed or was over a limit (200 MiB per package, 2 GiB and 1,500 packages in total, 10 minutes, 1 GiB of build files read), a redirect left nuget.org, a package archive or nuspec was malformed, a .NET file couldn't be read or isn't valid XML (an undeclared entity, an encoding git-bouncer can't read; a DOCTYPE in a NuGet file), or packages may come from feeds other than nuget.org. Also any import, project, command, task DLL or write destination only MSBuild could work out (a property function git-bouncer doesn't evaluate, an item transform, more combinations than it follows for a path), an import that leaves a package, a build step that uses a property another package sets, a nuspec attribute written twice in different case, or more MSBuild files than it reads (5,000 in the repo, 256 per package). git-bouncer doesn't cut any of these short quietly: a test fails on any limit in the .NET checks that isn't reported. A coverage gap: the result is incomplete. |
 | `DOTNET-BUILD-UNVERIFIED` | medium | The repo has a .NET build input (see [.NET projects](#net-projects-and-nuget-packages)). git-bouncer never calls a .NET build safe, so the result is never PASS: build and open it only in a throwaway environment. Shown as "? BUILD IT IN A SANDBOX" when it is the only coverage gap. Not a check that stopped early: a name check over the full file list, separate from the .NET analysis. |
+| `BUILD-UNVERIFIED-<ECOSYSTEM>` | medium | The repo has build inputs for a build system git-bouncer doesn't model (see [below](#build-systems-git-bouncer-doesnt-model)). Never PASS: open and build it only in a throwaway environment. |
+| `DEP-MANIFEST-UNREADABLE` | medium | A package manifest git-bouncer couldn't read the way its package manager does (a `package.json` with comments, `package.yaml`, `package.json5`), so its scripts weren't all checked. A coverage gap. |
 | `SCAN-FINDINGS-TRUNCATED` | info | More findings existed than the report lists (25 per rule, 400 total). The verdict already counts the listed ones. |
+
+## Build systems git-bouncer doesn't model
+
+Some build systems run a project's own code when an IDE or language server opens the folder, or when you install its dependencies. Their build files are programs (a Rust `build.rs`, a Gradle or sbt script, a Python `setup.py`, a `Gemfile`, a `CMakeLists.txt`), and git-bouncer does not work out what they run. So "nothing found" there is not "safe to open", and the result is never PASS.
+
+Each ecosystem found gets one finding, `BUILD-UNVERIFIED-` plus its name: `CARGO`, `GRADLE`, `MAVEN`, `SBT`, `BAZEL`, `PYTHON`, `CMAKE`, `MESON`, `RUBY`, `COMPOSER`, `SWIFT`, `DART`, `ELIXIR`, `HASKELL`, `R`, `ZIG`, `GAME-ENGINE` (Unity, Godot, Unreal), `CLOJURE`, `NIM`, `OCAML`, `PERL`, `JULIA`, `LUA`, `LATEX`. The verdict line reads `? BUILD IT IN A SANDBOX`, the exit code is 2 and `--json` says `"verdict": "incomplete"`, the same as for a .NET repo.
+
+- **How a repo is recognised:** by file and folder names only (`Cargo.toml`, `build.gradle.kts`, `pom.xml`, `.mvn/`, `setup.py`, `requirements*.txt`, `conftest.py`, `CMakeLists.txt`, `Gemfile`, `composer.json`, `Package.swift`, `*.xcodeproj/`, and so on), at any depth, in any letter case. Nothing is parsed, so there is no parser to confuse.
+- **Where the line is:** code that runs without you deliberately running the project. Task runners you start yourself (`make`, `just`, `npm run`), shell scripts, Dockerfiles and CI workflows are not floors: running the project runs its code.
+- **Real checks on top:** a few files with a small, fixed grammar are also checked and can FAIL or WARN on their own.
+
+| ID | Severity | What it means |
+|---|---|---|
+| `CARGO-CONFIG-EXEC` | high | `.cargo/config.toml` replaces the compiler, linker, runner or wrapper with a program of the repo's choosing. It runs on every cargo command, and when rust-analyzer opens the folder. |
+| `CARGO-CONFIG-SOURCE` | medium | `.cargo/config.toml` replaces crates.io or adds a registry, so dependencies come from another server. |
+| `COMPOSER-SCRIPT` / `COMPOSER-SCRIPT-DANGEROUS` | medium / high | `composer.json` has scripts that run on `composer install` or `update` (high when one downloads and runs code). |
+| `COMPOSER-CONFIG` | medium | `composer.json` adds package repositories, allows plugins, or turns off HTTPS checks. |
+| `WRAPPER-DISTRIBUTION-URL` | high | A Gradle or Maven wrapper is set to download its distribution from a server other than the official one; `./gradlew` and `./mvnw` run whatever that is. |
+| `MAVEN-CONFIG` | medium | `.mvn/extensions.xml`, `.mvn/jvm.config` or `.mvn/maven.config`: extensions and JVM flags added to every `mvn` command. |
+
+More dependency and package-manager findings added in 1.1.1:
+
+| ID | Severity | What it means |
+|---|---|---|
+| `LOCK-SHRINKWRAP-DEP` | high | A lockfile entry is a package that brings its own lockfile (`hasShrinkwrap`). npm installs what that file lists, from any server, not what this lockfile shows. |
+| `LOCK-NAME-MISMATCH` | high | A lockfile entry's tarball is a different package or version than the entry's name says. |
+| `LOCK-AMBIGUOUS-KEYS` | high | A lockfile or manifest has keys that differ only in letter case (`version` and `Version`), which different tools read differently. |
+| `PM-CONFIG-SETTING` | medium | A package-manager config file (`.npmrc`, `.yarnrc.yml`, `pnpm-workspace.yaml`, `bunfig.toml`) has a setting git-bouncer doesn't know to be harmless. |
+| `PACKAGE-MANAGER-FIELD` | medium | `package.json` `packageManager` names a package manager by URL, or one that isn't a plain version. |
+| `DEP-TRUSTED-SCRIPTS` | medium | `trustedDependencies` (bun) lets listed packages run install scripts. |
+| `DEP-PATCHES` | medium | The repo patches its dependencies on install (`patch-package`, `patches/`, `pnpm.patchedDependencies`): the patches are the repo's own code applied to trusted packages. |
+| `PY-REQ-URL` | medium | A Python requirement is installed straight from a URL or a git repository. |
+
+A known-vulnerable package whose advisory describes embedded malware or a backdoor (CWE-506 or CWE-912, or wording to that effect) is reported as `DEP-MALWARE`, whether or not the advisory has a `MAL-` ID.
 
 ## Adding a check
 

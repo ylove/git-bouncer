@@ -1,8 +1,9 @@
 name: Release
 
-# Stages git-bouncer on npm from a version tag, with npm trusted publishing: GitHub's OIDC token proves
-# to npm which repo and workflow is publishing, so there is NO long-lived npm token anywhere, and the
-# staged version only goes public after the maintainer approves it with 2FA.
+# Stages git-bouncer on npm from a version tag. The staged version only goes public after the maintainer
+# approves it with 2FA. The goal is npm trusted publishing (GitHub's OIDC token proves to npm which repo
+# and workflow is publishing, so no npm token exists anywhere); until that is set up on npmjs.com, the
+# stage step uses the NPM_TOKEN secret of the "release" environment (see RELEASING.md).
 # (This week's 1Password and SAP breaches both started from stolen developer tokens.)
 #
 # Runs only for a v*.*.* tag that matches package.json, and the publish job waits for approval

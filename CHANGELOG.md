@@ -1,8 +1,43 @@
 # Changelog
 
+## 1.1.1
+
+A security release. Upgrade with `npm install -g git-bouncer@1.1.1`; the sandbox image is rebuilt automatically. 1.1.0 was tagged but never published to npm: a full audit of the repository, started after reports from [@ChiefGyk3D](https://github.com/ChiefGyk3D) (#36, #37, #38, #39), found problems that had to be fixed first. Everything listed under 1.1.0 below is in this release. Several of these fixes also apply to 1.0.1, so 1.0.1 users should upgrade.
+
+### Security
+
+- **Your machine gets exactly the bytes the sandbox checked.** A repo's `.gitattributes` could make git write a different file on macOS than the one the Linux sandbox looked at. Both sides now check out the stored bytes whatever `.gitattributes` says, and the handoff compares every file on disk with the commit, byte for byte. A symlink's own text, which is what lands on your disk, is now checked as the file it becomes.
+- **The host install can't leave the lockfile.** A lockfile entry for a package that brings its own lockfile is refused, host npm is told to refuse git dependencies, and the sandbox no longer runs npm for a repo that declares a git or URL dependency (the result is incomplete instead).
+- **Build systems git-bouncer doesn't model are never "let in"** (#36). A repo with Rust, Gradle, Maven, sbt, Bazel, Python packaging, CMake, Meson, Bundler, Composer, Swift or Xcode, Dart, Elixir, Haskell, R, Zig, Unity/Godot/Unreal, Clojure, Nim, OCaml, Perl, Julia, LuaRocks or latexmk build files gets a `BUILD-UNVERIFIED-<ECOSYSTEM>` finding: `? BUILD IT IN A SANDBOX`, exit code 2. These tools run a project's own code when an IDE opens the folder or dependencies are installed, and git-bouncer can't see what they run. A few of their config files (`.cargo/config.toml`, composer scripts, Gradle and Maven wrapper URLs, `.mvn/`) are now also checked directly.
+- **Nothing in the sandbox can forge the report.** The scanner's memory and output are closed to every other process in the sandbox. A report from a run that timed out or ended with an error is incomplete (#37). The sandbox keeps no container log, has no setuid programs, and removes itself within an hour even if git-bouncer is killed.
+- **Auto-run files are read the way editors read them, in every folder.** VS Code tasks, settings and workspace files, dev containers (including compose files, privileged mode and credential mounts), Claude Code settings and MCP configs are found at any depth and parsed with the editors' own tolerance, and a difference between a strict and a tolerant reading is itself a finding. Settings git-bouncer doesn't know to be harmless are warnings. Config folders for editors and agents it doesn't model make the result incomplete.
+- **No file is exempt from the content checks.** A NUL byte, a first line that looks like a Git LFS pointer, image or font magic bytes, or a size over the read limit no longer skips a file silently: what wasn't read is a coverage gap. Bidirectional-text tricks are a failure in every kind of source file.
+- **Dependency checks fail closed.** Package manifests git-bouncer can't read the way their package manager does, pnpm hook files under any name, pnpm 9 lockfile entries from a URL or git, Python index overrides in every spelling, unpinned or unreadable requirements, and lockfile entries whose tarball isn't the package they name are all reported. Install scripts on the "ordinary build step" list are only treated as ordinary when they really are. Hijacked packages recorded as embedded malware are a failure even when the advisory has no `MAL-` ID.
+- **.NET:** every `.csx` and `.fsx` script, Unity projects, `omnisharp.json`, Cake scripts, .NET notebooks and `packages.<project>.config` are covered; hostile inputs that made the scanner slow, crash or run out of memory are bounded, and a phase that crashes no longer cancels the phases after it.
+- **Host hardening:** a timeout now stops everything the command started (#38); the shell wrapper can't be bypassed with git options before `clone`; the clone folder never defaults to a name other tools load code from; text from the repo can't draw a fake verdict line or forge the publisher line; `--json` escapes control and bidirectional characters.
+- **Release pipeline:** the release workflow waits for every required check on the tagged commit (#39).
+
+Thanks to [@ChiefGyk3D](https://github.com/ChiefGyk3D), whose reports and pull requests (#40, #41, #42, #43) started this audit. The Windows process-tree kill and the `CI green` job come from those pull requests.
+
+### Changed behavior
+
+- **Fewer repos are "let in".** Exit code 0 now means: no known red flags, and nothing recognised that runs the repo's code when you open the folder or install npm dependencies. Repos with one of the build systems above exit 2. So do repos with a git or URL npm dependency. Unknown package-manager settings and dependency patches are warnings (exit 3).
+- **The "let in" line** reads `✔ LET IN  No known red flags. Running the project still runs its code.`
+- `bouncer` with no arguments, or a help flag in the middle of a scan command, is a usage error (exit 2) instead of exit 0.
+- `--json` prints exactly one JSON object on every path, including errors and `--dry-run` (the plan is in its `plan` field).
+- The suggested pnpm command adds `--ignore-pnpmfile`. git-bouncer doesn't install automatically with an npm older than 11.10.
+- A kept sandbox (`--keep`) lasts at most an hour. The sandbox image is rebuilt when it is more than 14 days old, and `bouncer doctor` shows its tag, ID and build date.
+- After cloning a repo that has a `.gitattributes` file, line-ending and encoding conversion and filters stay off (in `.git/info/attributes`) until you turn them back on; git-bouncer tells you how.
+
+### Known limits
+
+- The sandbox can still reach services on your machine and local network (#21 tracks an allowlist for outgoing connections).
+- The Codespaces runtime doesn't have the container's protections for the scanner process; prefer Docker or Podman.
+- Releases are still staged with an npm token held by the release environment; see [RELEASING.md](RELEASING.md).
+
 ## 1.1.0
 
-.NET support, and a Codespaces sandbox for machines without Docker or Podman. Upgrade with `npm install -g git-bouncer@1.1.0`; the sandbox image is rebuilt automatically.
+.NET support, and a Codespaces sandbox for machines without Docker or Podman. (Never published to npm; released as part of 1.1.1.)
 
 ### .NET projects and NuGet packages
 

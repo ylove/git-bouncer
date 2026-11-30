@@ -28,8 +28,9 @@ git bouncer <url>        # the same thing, as a git subcommand
 
 ### What the pat-down looks for
 
-- **Runs when you open the folder:** VS Code tasks set to `folderOpen`, dev container commands that run on your host, AI-agent hooks and MCP servers.
-- **Runs when you install:** every install script npm would run (including `binding.gyp` builds and workspace scripts), plus `.npmrc`, `.yarnrc` and `.pnpmfile.cjs` tricks that work even with `--ignore-scripts`.
+- **Runs when you open the folder:** VS Code tasks set to `folderOpen`, workspace settings that start programs, dev container commands that run on your host, AI-agent hooks and MCP servers.
+- **Build systems it can't see into:** Rust, Gradle, Maven, Python packaging, CMake, Ruby, PHP, Swift and about twenty more run a project's own code when an IDE opens the folder or when you install its dependencies. git-bouncer doesn't model what they run, so such a repo is never "let in": the result is **build it in a sandbox**. The same goes for every .NET repo.
+- **Runs when you install (npm, yarn, pnpm, bun):** every install script npm would run (including `binding.gyp` builds and workspace scripts), plus `.npmrc`, `.yarnrc` and `.pnpmfile.cjs` tricks that work even with `--ignore-scripts`.
 - **Poisoned dependencies:** known-malicious packages (OSV), checksum mismatches against the lockfile, invalid registry signatures, typosquats, packages from outside the registry.
 - **.NET repos:** MSBuild hooks in the project (`<Exec>`, inline C# tasks, restore hooks, analyzer DLLs), `nuget.config` feeds and credential tricks, custom MSBuild SDKs, and the build files, PowerShell scripts and analyzers inside **every NuGet package the project would restore**, downloaded from nuget.org and read as data. MSBuild runs package build files on `dotnet build` and as soon as Visual Studio, Rider or C# Dev Kit opens the project, which is how the fake .NET take-home campaign got in. It also reads .NET 10 file-based apps (a lone `app.cs` with `#:package` lines). git-bouncer never restores or builds .NET projects for you, and never calls a .NET build safe: a .NET repo with no red flags is "build it in a sandbox", not a pass.
 - **Hidden code:** payloads pushed off-screen with whitespace, decode-then-execute, fake font files that are JavaScript, blockchain command-and-control, invisible Unicode and Trojan Source.
@@ -47,7 +48,7 @@ Every check, with its severity and a plain-language explanation: [docs/checks.md
 
 | | |
 |---|---|
-| `bouncer scan <url>` | Check only; never touches your disk. Exit code 0 let in, 1 turned away, 3 warning, 2 incomplete/error (a .NET repo is never 0: see [.NET](docs/checks.md#net-projects-and-nuget-packages)). Good for scripts. |
+| `bouncer scan <url>` | Check only; never touches your disk. Exit code 0 let in, 1 turned away, 3 warning, 2 incomplete/error (a .NET repo, or one with a build system git-bouncer doesn't model, is never 0: see [checks](docs/checks.md#build-systems-git-bouncer-doesnt-model)). Good for scripts. |
 | `bouncer clone <url> --ref v1.2.3` | Check a branch, tag or exact commit. |
 | `bouncer scan <url> --json` | Machine-readable result. Never asks, never installs. |
 | `bouncer doctor` | Which sandbox runtimes and extras it can use here. |
@@ -57,7 +58,7 @@ If you already use **Snyk**, git-bouncer offers to run it on copies of the depen
 
 ## What it can't do
 
-A clean result means **no known red flags**, not "safe". Static checks can be evaded, brand-new malware isn't in the databases yet, and nothing is run, so behavior that only shows up at runtime isn't seen. git-bouncer shrinks the blast radius of your first contact with an unfamiliar repo. It doesn't replace your judgment. The full list is in [THREAT_MODEL.md](THREAT_MODEL.md#known-limitations-read-these).
+A clean result means **no known red flags**, not "safe". Static checks can be evaded, brand-new malware isn't in the databases yet, and nothing is run, so behavior that only shows up at runtime isn't seen. "Let in" covers cloning, opening the folder and installing npm dependencies; **running or building the project still runs its code** (`make`, `npm run`, a shell script, a Dockerfile), and plain-language instructions to an AI agent are not judged. git-bouncer shrinks the blast radius of your first contact with an unfamiliar repo. It doesn't replace your judgment. The full list is in [THREAT_MODEL.md](THREAT_MODEL.md#known-limitations-read-these).
 
 ## Built in public
 
@@ -66,6 +67,6 @@ Every change landed through a pull request, and every pull request was attacked 
 - How it's put together: [docs/DESIGN.md](docs/DESIGN.md)
 - Contributing (new detections especially welcome): [CONTRIBUTING.md](CONTRIBUTING.md)
 - Found a vulnerability in git-bouncer itself? Please report it privately: [SECURITY.md](SECURITY.md)
-- Releases are published from CI with npm provenance and no long-lived tokens: [RELEASING.md](RELEASING.md)
+- Releases are staged from CI with npm provenance and only go public after the maintainer approves them with 2FA: [RELEASING.md](RELEASING.md)
 
 Licensed under [Apache-2.0](LICENSE).
