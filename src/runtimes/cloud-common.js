@@ -22,7 +22,7 @@ import { validateRef } from '../url.js'
 import { extractReport } from '../report.js'
 import { run, which } from '../proc.js'
 import { clean } from '../ui/sanitize.js'
-import { sandboxFlags } from './container.js'
+import { sandboxFlags, SCANNER_NODE } from './container.js'
 
 /** The local tag the sandbox image gets inside the build machine. Never pushed anywhere. */
 export const SANDBOX_IMAGE = 'git-bouncer-sandbox:scan'
@@ -47,7 +47,7 @@ export function sandboxRunArgs({ interactive = false } = {}) {
  * printing a forged report. The scanner reads it from the first line of stdin instead.
  */
 export function scannerCommand({ url, ref }) {
-  return ['node', SCANNER_ENTRY, `--url=${url}`, ...(ref ? [`--ref=${ref}`] : []), '--nonce-stdin']
+  return [SCANNER_NODE, SCANNER_ENTRY, `--url=${url}`, ...(ref ? [`--ref=${ref}`] : []), '--nonce-stdin']
 }
 
 /**

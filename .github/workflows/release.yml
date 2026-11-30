@@ -1,8 +1,9 @@
 name: Release
 
-# Stages git-bouncer on npm from a version tag, with npm trusted publishing: GitHub's OIDC token proves
-# to npm which repo and workflow is publishing, so there is NO long-lived npm token anywhere, and the
-# staged version only goes public after the maintainer approves it with 2FA.
+# Stages git-bouncer on npm from a version tag. The staged version only goes public after the maintainer
+# approves it with 2FA. The goal is npm trusted publishing (GitHub's OIDC token proves to npm which repo
+# and workflow is publishing, so no npm token exists anywhere); until that is set up on npmjs.com, the
+# stage step uses the NPM_TOKEN secret of the "release" environment (see RELEASING.md).
 # (This week's 1Password and SAP breaches both started from stolen developer tokens.)
 #
 # Runs only for a v*.*.* tag that matches package.json, and the publish job waits for approval
@@ -18,8 +19,61 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The tagged commit must have passed every required check: the unit tests on all three systems, the
+  # Docker and Podman sandbox tests, the hygiene job, CodeQL and zizmor. Tagging right after a merge is
+  # fine: this waits for checks that are still running, and fails if any is missing or not green.
+  # (Like every check in this file, this guards against releasing by mistake. The workflow file comes
+  # from the tagged commit, so it is not a defence against a stolen maintainer credential; the npm 2FA
+  # approval is. See RELEASING.md.)
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    permissions:
+      checks: read # read the tagged commit's check runs
+    steps:
+      - name: Every required check passed on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REQUIRED: |
+            test (ubuntu-latest, node 22)
+            test (ubuntu-latest, node 24)
+            test (macos-latest, node 22)
+            test (macos-latest, node 24)
+            test (windows-latest, node 22)
+            test (windows-latest, node 24)
+            sandbox (docker)
+            sandbox (podman)
+            hygiene
+            CI green
+            analyze (actions)
+            analyze (javascript-typescript)
+            zizmor
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 60); do
+            # The newest GitHub Actions run of each name, as "name<TAB>status<TAB>conclusion".
+            gh api --paginate "repos/$GH_REPO/commits/$GITHUB_SHA/check-runs?per_page=100" \
+              --jq '.check_runs[] | select(.app.slug == "github-actions") | [.name, .status, (.conclusion // ""), .started_at] | @tsv' \
+              | sort -t "$(printf '\t')" -k1,1 -k4,4r | awk -F '\t' '!seen[$1]++' > runs.tsv
+            waiting=0; failed=0
+            while IFS= read -r name; do
+              [ -n "$name" ] || continue
+              line="$(awk -F '\t' -v n="$name" '$1 == n' runs.tsv)"
+              status="$(printf '%s' "$line" | cut -f2)"; conclusion="$(printf '%s' "$line" | cut -f3)"
+              if [ -z "$line" ] || [ "$status" != "completed" ]; then echo "waiting: $name (${status:-not started})"; waiting=1
+              elif [ "$conclusion" != "success" ]; then echo "FAILED: $name ($conclusion)"; failed=1
+              fi
+            done <<< "$REQUIRED"
+            if [ "$failed" = 1 ]; then echo "A required check did not pass on $GITHUB_SHA. Not releasing."; exit 1; fi
+            if [ "$waiting" = 0 ]; then echo "All required checks passed on $GITHUB_SHA."; exit 0; fi
+            sleep 30
+          done
+          echo "Required checks did not finish within 30 minutes on $GITHUB_SHA. Not releasing."; exit 1
+
   build:
     name: build
+    needs: gate
     runs-on: ubuntu-latest
     permissions:
       contents: read # check out the tagged commit

@@ -5,19 +5,23 @@
 // Time-of-check vs time-of-use: between the scan and this clone, the repo's owner could push something
 // new, or serve this machine different data than it served the sandbox. So nothing is cloned: an empty
 // repository is created and only the commit the sandbox scanned is fetched, by its ID, and the commit and
-// tree IDs are verified. Git object IDs are hashes of content. With filters, hooks and LFS switched off
-// (below), what git writes to disk is exactly what it stores, so matching IDs mean matching files.
+// tree IDs are verified. Git object IDs are hashes of content, but they describe what git STORES. What git
+// writes to disk can differ: .gitattributes can ask for line-ending or encoding conversion (and git on
+// two systems converts differently), and a filesystem can fold two names into one. So conversions,
+// filters, hooks and LFS are switched off (HOST_GIT and RAW_CHECKOUT_ATTRIBUTES), and then nothing is
+// taken on trust: every file on disk is hashed and compared with the ID git stored for it.
 //
 // Nothing here runs inside the new folder until it's verified, and nothing ever resolves a program from
 // inside it: a repo can ship its own `npm.cmd` or `node_modules/.bin/git`, and on Windows the current
 // folder is searched before PATH.
 
-import { lstat, rm, writeFile, readdir, open, constants, realpath } from 'node:fs/promises'
+import { lstat, rm, mkdir, writeFile, readdir, open, constants, realpath } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { devNull } from 'node:os'
 import path from 'node:path'
 import { run, which, trustedPathDirs } from './proc.js'
 import { validateDir } from './cli.js'
-import { DOTNET_FLOOR_ID } from '../sandbox/scanner/findings.js'
+import { DOTNET_FLOOR_ID, BUILD_FLOOR_PREFIX, RAW_CHECKOUT_ATTRIBUTES } from '../sandbox/scanner/findings.js'
 
 // Host git runs with none of the system's or your global configuration (no LFS smudge filter, no hooks
 // path, no fsmonitor, no aliases), plus explicit hardening on every command.
@@ -31,7 +35,47 @@ export const HOST_GIT = [
   // Symlinks are written as small text files holding their target, exactly as the sandbox saw them.
   // A link can't redirect a later tool (npm, your editor) to files the scan never looked at.
   '-c', 'core.symlinks=false',
+  // No line-ending conversion from settings either (Windows git would otherwise write CRLF for "text" files).
+  '-c', 'core.autocrlf=false', '-c', 'core.eol=lf',
 ]
+
+/**
+ * The tracked files whose bytes on disk are not the bytes git stored for them: each file is hashed the way
+ * git hashes a blob (no conversion of any kind) and compared with its ID in the index. Symlink entries are
+ * included: with core.symlinks=false they are plain files holding the target. Submodule entries have no file.
+ * @param {string} dest     the new repository's folder
+ * @param {string} listing  output of `git ls-files -s -z`
+ * @returns {Promise<string[]>} paths that differ, are missing, or aren't plain files (at most `max`)
+ */
+export async function worktreeDifferences(dest, listing, { max = 5 } = {}) {
+  const bad = []
+  for (const record of listing.split('\0')) {
+    if (!record) continue
+    const m = /^(\d{6}) ([0-9a-f]+) (\d)\t([\s\S]+)$/.exec(record)
+    // Anything this can't read (another hash format, a merge stage) is a difference, never a pass.
+    if (!m || m[2].length !== 40 || m[3] !== '0') { bad.push(m ? m[4] : '(unreadable index entry)'); if (bad.length >= max) break; continue }
+    const [, mode, id, , file] = m
+    if (mode === '160000') continue
+    const full = path.resolve(dest, file)
+    const rel = path.relative(dest, full)
+    let same = false
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      let fh
+      try {
+        fh = await open(full, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+        const st = await fh.stat()
+        if (st.isFile()) {
+          const hash = createHash('sha1').update(`blob ${st.size}\0`)
+          let seen = 0
+          for await (const chunk of fh.createReadStream({ autoClose: false })) { seen += chunk.length; hash.update(chunk) }
+          same = seen === st.size && hash.digest('hex') === id
+        }
+      } catch { /* missing, a real link, unreadable: a difference */ } finally { await fh?.close().catch(() => {}) }
+    }
+    if (!same) { bad.push(file); if (bad.length >= max) break }
+  }
+  return bad
+}
 // The environment every host program starts with: what processes need to run at all, where your own
 // config lives, and your own network setup (proxies, the certificate authorities you trust). Nothing
 // else from your shell is passed on. That drops variables that make git ask some other program for a
@@ -84,6 +128,9 @@ export function hostGitEnv(env = process.env, { cwd = process.cwd() } = {}) {
 
 export class HandoffError extends Error {}
 
+// A package's place in a lockfile: node_modules/<name> or node_modules/@scope/<name>, nested any number of times.
+const LOCK_KEY = /^(node_modules\/(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*\/?)+$/i
+
 /** A lockfile generated in the sandbox must look exactly like an npm registry lockfile before it touches disk. */
 export function validateGeneratedLockfile(text) {
   let lock
@@ -91,11 +138,11 @@ export function validateGeneratedLockfile(text) {
   if (!lock || typeof lock !== 'object' || ![2, 3].includes(lock.lockfileVersion) || !lock.packages || typeof lock.packages !== 'object') {
     throw new HandoffError('the lockfile generated in the sandbox has an unexpected format')
   }
-  const KEY = /^(node_modules\/(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*\/?)+$/i
   for (const [key, p] of Object.entries(lock.packages)) {
     if (key === '') continue
-    if (!KEY.test(key.replace(/\/$/, '')) || key.includes('..')) throw new HandoffError(`the generated lockfile has an unexpected entry (${key.slice(0, 80)})`)
+    if (!LOCK_KEY.test(key.replace(/\/$/, '')) || key.includes('..')) throw new HandoffError(`the generated lockfile has an unexpected entry (${key.slice(0, 80)})`)
     if (!p || typeof p !== 'object' || p.link || p.bundled || p.inBundle) throw new HandoffError(`the generated lockfile has a linked or bundled entry (${key.slice(0, 80)})`)
+    if (p.hasShrinkwrap !== undefined && p.hasShrinkwrap !== false) throw new HandoffError(`the generated lockfile has a package that brings its own lockfile (${key.slice(0, 80)})`)
     const plain = typeof p.resolved === 'string' && (() => { try { return new URL(p.resolved).href === p.resolved && !/%2e/i.test(p.resolved) } catch { return false } })()
     if (typeof p.resolved !== 'string' || !plain || !/^https:\/\/registry\.npmjs\.org\/[^?#]+\.tgz$/.test(p.resolved) ||
         typeof p.integrity !== 'string' || !/^sha512-[A-Za-z0-9+/=]+$/.test(p.integrity)) {
@@ -127,13 +174,22 @@ export function lockfileNotRegistryOnly(text) {
   // A relative path that stays inside the repo (workspace folders, links to them).
   const inside = r => typeof r === 'string' && r !== '' && !/^([A-Za-z]:|[\\/])/.test(r) && !/^\.\.(\/|$)/.test(path.posix.normalize(r.replace(/\\/g, '/')))
   const label = k => String(k).slice(0, 80)
+  // A workspace folder path: plain segments, none of them "..", ".", empty or starting with a dot.
+  const plainFolder = r => r.split('/').every(seg => seg !== '' && !seg.startsWith('.') && !/[\\:]/.test(seg))
   if (lock.packages && typeof lock.packages === 'object') {
     for (const [key, p] of Object.entries(lock.packages)) {
       if (key === '') continue
       if (!p || typeof p !== 'object') return `its lockfile has an unexpected entry (${label(key)})`
       if (!key.split('/').includes('node_modules')) {
-        if (inside(key)) continue // a workspace folder in the repo
+        if (inside(key) && plainFolder(key)) continue // a workspace folder in the repo
         return `its lockfile lists a project outside the repo (${label(key)})`
+      }
+      // "<workspace folder>/node_modules/<name>/node_modules/<name>...": nothing that climbs out (".."), no
+      // hidden or special folders (node_modules/.bin), no empty segments.
+      const at = key.indexOf('node_modules/')
+      const prefix = key.slice(0, at)
+      if ((prefix !== '' && !(prefix.endsWith('/') && inside(prefix.slice(0, -1)) && plainFolder(prefix.slice(0, -1)))) || !LOCK_KEY.test(key.slice(at))) {
+        return `its lockfile has an unexpected entry (${label(key)})`
       }
       if (p.inBundle || p.bundled) {
         // A bundled package ships inside its parent's tarball, which is hash-checked. npm ignores the flag on
@@ -150,6 +206,9 @@ export function lockfileNotRegistryOnly(text) {
         return `its lockfile links a package to a folder outside the repo (${label(key)})`
       }
       if (!fromRegistry(p)) return `its lockfile has packages from outside the npm registry, or without a sha512 hash (${label(key)})`
+      // A package that ships its own npm-shrinkwrap.json: npm installs what THAT file lists under it (any
+      // URL, any git repository), not what this lockfile shows. Any value but an absent or false flag counts.
+      if (p.hasShrinkwrap !== undefined && p.hasShrinkwrap !== false) return `its lockfile has a package that brings its own lockfile, which npm would follow to other servers (${label(key)})`
     }
     // lockfileVersion 2 also carries the old "dependencies" section, which an older npm reads instead.
     // The repo can choose which npm runs (a Volta pin, for one), so that section must be clean too.
@@ -244,6 +303,18 @@ export function dotnetHandoffNote(pm, findings = []) {
     'git-bouncer never calls a .NET build safe and does not restore or build it for you: build and open it only in a throwaway environment (a VM, container or Codespace with no credentials).'
 }
 
+/**
+ * Build systems git-bouncer doesn't model (issue #36): what to tell someone who just cloned such a project.
+ * @returns {string|null}
+ */
+export function buildHandoffNote(findings) {
+  const floors = Array.isArray(findings) ? findings.filter(f => typeof f?.id === 'string' && f.id.startsWith(BUILD_FLOOR_PREFIX)) : []
+  if (!floors.length) return null
+  return 'Opening this project in an IDE, installing its dependencies or building it runs its own build code, which git-bouncer does not model ' +
+    `(${floors.map(f => f.id.slice(BUILD_FLOOR_PREFIX.length).toLowerCase()).join(', ')}; the scan explained each). ` +
+    'Do those things only in a throwaway environment (a VM, container or Codespace with no credentials), not on this machine.'
+}
+
 /** Submodules weren't fetched or checked: bringing them in brings in unchecked code (1.1.0 release audit, L5). */
 export function submoduleHandoffNote(findings) {
   if (!Array.isArray(findings) || !findings.some(f => f?.id === 'GIT-SUBMODULES')) return null
@@ -253,7 +324,19 @@ export function submoduleHandoffNote(findings) {
 /** The install command for npm, the one package manager the sandbox actually runs. Constant arguments only. */
 export function installCommand(kind, { ignoreScripts }) {
   if (kind !== 'npm') return null
-  return ['npm', ['ci', ...(ignoreScripts ? ['--ignore-scripts'] : [])]]
+  // --allow-git=none: npm refuses every git dependency, wherever it is named (the lockfile check already
+  // refuses them in the repo's own lockfile; this also covers anything npm would find on its own, such as
+  // a lockfile shipped inside a package). To install a git dependency npm clones the repository and runs
+  // another npm inside it, under that repository's own settings.
+  return ['npm', ['ci', ...(ignoreScripts ? ['--ignore-scripts'] : []), '--allow-git=none']]
+}
+
+/** Does this npm know --allow-git (11.10.0 and later)? An older npm ignores the flag without a word. */
+export function npmSupportsAllowGit(version) {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(version ?? '').trim())
+  if (!m) return false
+  const [major, minor] = [Number(m[1]), Number(m[2])]
+  return major > 11 || (major === 11 && minor >= 10)
 }
 
 /** What we'd tell someone to run themselves when git-bouncer won't install for them. */
@@ -265,7 +348,7 @@ export function manualInstallHint(kind, { berry = false } = {}) {
       ? 'yarn install --immutable --mode=skip-build   (note: this runs the Yarn release committed in .yarn/releases; review it first)'
       : 'yarn install --frozen-lockfile --ignore-scripts'
   }
-  return { npm: 'npm ci --ignore-scripts', pnpm: 'pnpm install --frozen-lockfile --ignore-scripts', bun: 'bun install --frozen-lockfile --ignore-scripts' }[kind] || null
+  return { npm: 'npm ci --ignore-scripts', pnpm: 'pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile', bun: 'bun install --frozen-lockfile --ignore-scripts' }[kind] || null
 }
 
 /**
@@ -341,6 +424,10 @@ export async function handoff({ target, report, findings, dir, install, runtime,
       const r = await git(args)
       if (r.code !== 0) throw new HandoffError(`could not create the repository: ${r.stderr.trim().split('\n').pop()}`)
     }
+    // The same rule as the sandbox's checkout: write the stored bytes, whatever the repo's .gitattributes
+    // say. Otherwise git here and git there can turn one stored file into two different files.
+    await mkdir(path.join(dest, '.git', 'info'), { recursive: true })
+    await writeFile(path.join(dest, '.git', 'info', 'attributes'), RAW_CHECKOUT_ATTRIBUTES)
     let fetched = await git(steps.fetch)
     if (fetched.code !== 0 && !isSha) {
       // This server won't hand out a commit by its ID. Ask for the branch by name (still one commit), and
@@ -369,6 +456,9 @@ export async function handoff({ target, report, findings, dir, install, runtime,
       await git(['-C', dest, 'update-ref', `refs/remotes/origin/${branch}`, commit])
     } else co = await git(['-C', dest, 'checkout', '--quiet', '--detach', commit, '--'])
     if (co.code !== 0) throw new HandoffError(`checkout failed: ${co.stderr.trim().split('\n').pop()}`)
+    // git can report a file it could not write as asked (an encoding it doesn't know, say) and still exit 0.
+    const complaint = co.stderr.split('\n').find(l => /^(error|fatal):/.test(l))
+    if (complaint) throw new HandoffError(`git reported a problem while writing the files, so nothing was kept: ${complaint.slice(0, 200)}`)
     const [nowCommit, nowTree] = (await git(['-C', dest, 'rev-parse', 'HEAD', 'HEAD^{tree}'])).stdout.trim().split('\n')
     if (nowCommit !== commit || nowTree !== tree) throw new HandoffError('the checked-out files do not match what was scanned')
     // Commit and tree IDs describe what git stored. What landed on disk can still differ on this
@@ -378,12 +468,23 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     if (st.code !== 0 || st.stdout.trim() !== '') {
       throw new HandoffError('on this filesystem the checked-out files differ from what was scanned (usually two paths that only differ by case or by look-alike characters). Nothing was kept.')
     }
-    const links = (await git(['-C', dest, 'ls-files', '-s'])).stdout.split('\n').filter(l => l.startsWith('120000 ')).length
-    out.note(`verified: commit ${commit.slice(0, 12)} and tree ${tree.slice(0, 12)} match the scan, and the files on disk match the commit (written with filters, hooks, LFS and symlinks off)`)
+    // git status trusts git's own idea of "unchanged". This doesn't: the bytes of every file on disk must
+    // hash to the ID stored for it, so a conversion git applied on the way out can't go unnoticed.
+    const index = await git(['-C', dest, 'ls-files', '-s', '-z'])
+    if (index.code !== 0 || index.truncated) throw new HandoffError('could not list the checked-out files to verify them. Nothing was kept.')
+    const differ = await worktreeDifferences(dest, index.stdout)
+    if (differ.length) {
+      throw new HandoffError(`the files written to disk are not byte-for-byte what was scanned (${differ.slice(0, 3).map(f => f.slice(0, 80)).join(', ')}${differ.length > 3 ? ', ...' : ''}). Nothing was kept.`)
+    }
+    const links = index.stdout.split('\0').filter(l => l.startsWith('120000 ')).length
+    out.note(`verified: commit ${commit.slice(0, 12)} and tree ${tree.slice(0, 12)} match the scan, and every file on disk is byte-for-byte the stored one (written with conversions, filters, hooks, LFS and symlinks off)`)
     out.note(onBranch
       ? `This is a one-commit copy of exactly what was scanned, on branch ${branch} (tracking origin/${branch}). Its history and anything newer were not downloaded: \`git pull\` or \`git fetch --unshallow\` would bring in commits git-bouncer has not checked, so run git-bouncer again before you do.`
       : `This is a one-commit copy of exactly what was scanned${target.ref ? ` (${target.ref}, as a detached HEAD)` : ' (detached HEAD)'}. Its history and anything newer were not downloaded: \`git fetch --unshallow origin\` would bring in commits git-bouncer has not checked, so run git-bouncer again before you do.`)
     if (links) out.note(`${links} symlink(s) were written as plain text files holding their targets. After reviewing them, restore real links with: cd ${dir} && git config core.symlinks true && git checkout -- .`)
+    if (await lstat(path.join(dest, '.gitattributes')).catch(() => null)) {
+      out.note(`This repo has a .gitattributes file. Its files were written exactly as stored, as the sandbox checked them: line-ending and encoding conversion and filters (Git LFS among them) are switched off in .git/info/attributes. To turn them back on after reviewing .gitattributes: cd ${dir} && rm .git/info/attributes && git checkout -- .`)
+    }
     created = false // from here on, the folder is the user's
     onCreated(null)
 
@@ -392,6 +493,8 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     const pm = report.packageManager
     const dotnet = dotnetHandoffNote(pm, findings)
     if (dotnet) out.note(dotnet)
+    const build = buildHandoffNote(findings)
+    if (build) out.note(build)
     const sub = submoduleHandoffNote(findings)
     if (sub) out.note(sub)
     if (pm && pm.kind === 'dotnet') return { dest, installed: false, ignoreScripts: null, manual: null }
@@ -436,6 +539,12 @@ export async function handoff({ target, report, findings, dir, install, runtime,
       return { dest, installed: false, ignoreScripts, manual: 'npm ci --ignore-scripts' }
     }
     const [, args] = installCommand('npm', { ignoreScripts })
+    // Asked from the current folder, not from inside the clone, so nothing in the repo is read for it.
+    const npmVersion = (await run(npm.cmd, [...npm.args, '--version'], { cwd, env: { ...installEnv(process.env, { cwd: dest }), ...GIT_FIXED_ENV }, timeoutMs: 60_000 })).stdout.trim().split('\n').pop()
+    if (!npmSupportsAllowGit(npmVersion)) {
+      out.note(`Dependencies were not installed: your npm (${/^[\w.-]{1,30}$/.test(npmVersion) ? npmVersion : 'version unknown'}) is older than 11.10, the first that can be told to refuse git dependencies (--allow-git=none). Update npm, or install yourself with: cd ${dir} && npm ci --ignore-scripts`)
+      return { dest, installed: false, ignoreScripts, manual: 'npm ci --ignore-scripts' }
+    }
     out.step(`Installing dependencies: npm ${args.join(' ')}`)
     // npm runs with the same allowlisted environment, and any git it starts gets the same hardening.
     const [cmd, cmdArgs, extraEnv] = [npm.cmd, [...npm.args, ...args], GIT_FIXED_ENV]

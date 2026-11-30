@@ -12,12 +12,14 @@ import { computeVerdict, EXIT } from '../verdict.js'
 import { handoff, HandoffError } from '../handoff.js'
 import { idCheck as realIdCheck } from '../idcheck/index.js'
 import { snykReady, snykTest, snykUnavailable } from '../snyk.js'
-import { clean } from '../ui/sanitize.js'
-import { COVERAGE_GAPS, DOTNET_FLOOR_ID } from '../../sandbox/scanner/findings.js'
+import { clean, safeJson } from '../ui/sanitize.js'
+import { jsonResult, reasonsFor, ID_CHECK_FAILED, SANDBOX_ERROR } from '../json-result.js'
+import { isGap, isFloor, DOTNET_FLOOR_ID } from '../../sandbox/scanner/findings.js'
 import { has } from '../proc.js'
 
-// COVERAGE_GAPS (imported above, shared with the scanner so its report caps never drop one): findings that
-// mean "a check didn't run to the end". The result is then INCOMPLETE, not a WARN.
+// isGap (imported above, shared with the scanner so its report caps never drop one): findings that mean
+// "a check didn't run to the end", plus the floors ("git-bouncer never calls this kind of build safe").
+// The result is then INCOMPLETE, not a WARN.
 
 /** The ID check (src/idcheck): look-alikes, known-bad repos and reputation, before anything downloads. */
 async function runIdCheck(target, deps) {
@@ -39,7 +41,9 @@ function describePublisher(facts) {
   // so it is not repeated here as if it were verified.
   if (facts.verifiedOrg) parts.push('organization with a GitHub-verified domain')
   if (Number.isFinite(facts.stars)) parts.push(`${facts.stars} stars`)
-  if (facts.latestRelease) parts.push(`latest release ${facts.latestRelease}`)
+  // The tag is the publisher's own text (the ID check only passes on plain version-like tags): quoted, so
+  // it can't read as one of the facts around it.
+  if (facts.latestRelease) parts.push(`latest release "${facts.latestRelease}"`)
   return parts.join(', ')
 }
 
@@ -87,7 +91,10 @@ async function pickRuntime(options, deps) {
 /** Print exactly what a cloud runtime would run, without running anything. */
 async function printPlan(runtime, target, options, stdout) {
   const p = await runtime.plan({ url: target.url, ref: options.ref, nonce: '0'.repeat(32), sandboxDir: SANDBOX_DIR })
-  stdout.write(`${JSON.stringify({ runtime: runtime.name, steps: p.steps, files: p.files, notes: p.notes }, null, 2)}\n`)
+  const plan = { runtime: runtime.name, steps: p.steps, files: p.files, notes: p.notes }
+  // With --json the plan is part of the one JSON object the caller prints.
+  if (!options.json) stdout.write(`${safeJson(plan, 2)}\n`)
+  return plan
 }
 
 /**
@@ -96,17 +103,45 @@ async function printPlan(runtime, target, options, stdout) {
  *          snyk?: {installed: () => Promise<boolean>, ready: () => Promise<boolean>, test: Function}}} deps
  *   snyk: replaces the Snyk CLI (tests use this so they never spend real Snyk tests)
  */
+/**
+ * What the sandbox runtime said about the run itself, beyond the report text.
+ * @param {{exitCode?: number, timedOut?: boolean, truncated?: boolean}} result
+ * @returns {string[]}
+ */
+export function runtimeProblems(result) {
+  const problems = []
+  if (result?.timedOut) problems.push('the sandbox ran out of time')
+  if (result?.truncated) problems.push('the scanner printed more output than git-bouncer reads')
+  if (result?.exitCode !== undefined && result.exitCode !== 0) {
+    problems.push(`the scanner ended with exit code ${Number.isInteger(result.exitCode) ? result.exitCode : 'unknown'}`)
+  }
+  return problems
+}
+
 export async function check(cmd, deps) {
   const { out, prompter, stdout, version } = deps
   const { target, options } = cmd
   const json = options.json
+  // --json promises exactly one JSON object on stdout on every way out of this function, with the repo's
+  // text escaped (jsonResult writes it with safeJson), so a script never mistakes "no output" or a stray
+  // line for a result. Every one carries the same envelope (docs/json-output.md).
+  const emit = r => { if (json) stdout.write(`${jsonResult({ target: target.display, ...r })}\n`) }
+  // reason_codes: the gap and floor IDs among the findings, plus the host's own codes for what happened.
+  const reasons = (findings, ...codes) => reasonsFor(findings, [...codes, ...(idComplete ? [] : [ID_CHECK_FAILED])])
+  // Nothing was checked (a dry run, no sandbox runtime, a sandbox that could not run): outcome "error".
+  const stopped = (stage, error, codes = [], extra = {}) => emit({ verdict: 'incomplete', outcome: 'error', reasons: reasons(all, ...codes), extra: { stage, error, findings: all, ...extra } })
   const all = []
+  let idComplete = true
   let session = null
   let runtime = null
   let keep = options.keep
   let halfCloned = null // a destination folder the handoff is still filling in
-  const cleanup = async () => { if (session && runtime && !keep) { await runtime.destroy(session).catch(() => {}); session = null } }
+  const cleanup = async () => { if (session && runtime && !keep) { await runtime.destroy(session).catch(e => out.note(clean(String(e?.message ?? e), { max: 300 }))); session = null } }
+  let interrupted = false
   const onSignal = async signal => {
+    // A second Ctrl-C while the sandbox is being removed must not stop the removal half-way.
+    if (interrupted) { out.note('Still removing the sandbox, one moment...'); return }
+    interrupted = true
     out.line(); out.note(`Interrupted (${signal}): removing the sandbox${halfCloned ? ' and the unfinished clone' : ''}...`)
     keep = false
     await cleanup()
@@ -114,7 +149,7 @@ export async function check(cmd, deps) {
     process.exit(signal === 'SIGINT' ? 130 : 143)
   }
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
-  for (const s of signals) process.once(s, onSignal)
+  for (const s of signals) process.on(s, onSignal)
 
   try {
     out.line(`${out.c.bold('git-bouncer')} ${out.c.dim(version)}  checking ${clean(target.display)}${options.ref ? ` @ ${clean(options.ref)}` : ''}`)
@@ -123,6 +158,7 @@ export async function check(cmd, deps) {
     // 1. ID check, on this machine, before anything is downloaded.
     out.step('ID check: who published this, and is it who it claims to be?')
     const id = await runIdCheck({ ...target, ref: options.ref }, deps)
+    idComplete = id.complete !== false
     all.push(...id.findings)
     const who = describePublisher(id.facts)
     if (who) out.note(clean(who, { max: 200 }))
@@ -132,7 +168,7 @@ export async function check(cmd, deps) {
     if (early.verdict === 'fail') {
       out.verdict('fail', early.counts)
       out.note('Turned away at the door: nothing was downloaded.')
-      if (json) stdout.write(`${JSON.stringify({ verdict: 'fail', stage: 'id-check', target: target.display, findings: id.findings })}\n`)
+      emit({ verdict: 'fail', outcome: 'fail', reasons: reasons(id.findings, ID_CHECK_FAILED), extra: { stage: 'id-check', findings: id.findings } })
       return EXIT.FAIL
     }
 
@@ -140,11 +176,16 @@ export async function check(cmd, deps) {
     out.line()
     // A dry run only prints the cloud plan: it works before the cloud setup exists, so you can see what it needs.
     if (options.dryRun) {
-      if (!CLOUD[options.runtime]) { out.note('--dry-run only applies to --runtime gcp or aws.'); return EXIT.ERROR }
-      await printPlan(CLOUD[options.runtime]({}), target, options, stdout)
+      if (!CLOUD[options.runtime]) {
+        out.note('--dry-run only applies to --runtime gcp or aws.')
+        stopped('dry-run', '--dry-run only applies to --runtime gcp or aws')
+        return EXIT.ERROR
+      }
+      const plan = await printPlan(CLOUD[options.runtime]({}), target, options, stdout)
       const a = await CLOUD[options.runtime]({}).available().catch(e => ({ ok: false, reason: e.message }))
       if (!a.ok) out.note(`Not runnable yet: ${a.reason}`)
       out.note('Dry run: nothing was checked, so this exits 2, never 0.')
+      stopped('dry-run', 'dry run: nothing was checked', [], { plan })
       return EXIT.ERROR
     }
     out.step('Pat-down: cloning into a throwaway sandbox with none of your credentials')
@@ -162,15 +203,17 @@ export async function check(cmd, deps) {
         for (const step of offer.nextSteps || []) out.note(step)
         if (offer.installed) out.note('Installed. Run the same bouncer command again to check the repo.')
       }
+      stopped('sandbox', `no sandbox runtime is available: ${clean(picked.reasons.map(r => String(r).replace(/[.\s]+$/, '')).join('; '), { max: 300 })}`, [SANDBOX_ERROR])
       return EXIT.ERROR
     }
 
     out.note(`using ${runtime.describe()}`)
     if (runtime.sweepStale) await runtime.sweepStale().catch(() => 0)
-    const image = runtime.ensureImage ? await runtime.ensureImage(version) : null
     const nonce = randomBytes(16).toString('hex')
     let result
     try {
+      // Building the sandbox image can fail too (no network, a full disk): the same plain error.
+      const image = runtime.ensureImage ? await runtime.ensureImage(version) : null
       // onSession hands us the sandbox's name before it starts, so an interrupt can always remove it, and
       // the cleanup below never depends on the error object.
       result = await runtime.scan({ url: target.url, ref: options.ref, nonce, image, sandboxDir: SANDBOX_DIR, onSession: s => { session = s } })
@@ -181,11 +224,18 @@ export async function check(cmd, deps) {
       if (e?.discardSandbox) keep = false // a sandbox that must not be used is removed even with --keep
       out.note(`The sandbox could not run: ${why}`)
       if (process.env.BOUNCER_DEBUG && e?.stack) process.stderr.write(`${clean(e.stack, { multiline: true })}\n`)
-      if (json) stdout.write(`${JSON.stringify({ verdict: 'incomplete', stage: 'sandbox', target: target.display, error: why, findings: id.findings })}\n`)
+      stopped('sandbox', why, [SANDBOX_ERROR])
       return EXIT.ERROR
     }
     session = result.session
-    const { report, complete, problems } = extractReport(result.reportText, nonce)
+    const extracted = extractReport(result.reportText, nonce)
+    const { report, problems } = extracted
+    // A report is only the whole story when the run that printed it also ended normally. The scanner
+    // exits 0 after printing a report, so a timeout or any other exit code means something was cut
+    // short or went wrong around it, and that can never be a pass.
+    const runProblems = runtimeProblems(result)
+    problems.push(...runProblems)
+    const complete = extracted.complete && runProblems.length === 0
     if (report) all.push(...report.findings)
     for (const p of problems) {
       all.push({ id: 'SCAN-INCOMPLETE', severity: 'medium', title: 'The pat-down did not complete', detail: p })
@@ -218,17 +268,27 @@ export async function check(cmd, deps) {
     const sandboxFindings = all.filter(f => !id.findings.includes(f))
     if (sandboxFindings.length) out.findings(sandboxFindings)
     else out.note('nothing suspicious found')
-    const gaps = all.filter(f => COVERAGE_GAPS.has(f.id))
+    const gaps = all.filter(f => isGap(f.id))
     const v = computeVerdict(all, { complete: complete && id.complete !== false && gaps.length === 0 })
-    // Incomplete only because it's a .NET repo (git-bouncer never calls a .NET build safe): said as that,
-    // not as a pat-down that didn't finish.
-    const dotnetOnly = v.verdict === 'incomplete' && complete && id.complete !== false && gaps.length > 0 && gaps.every(g => g.id === DOTNET_FLOOR_ID)
-    const otherWarnings = all.some(f => f.severity === 'medium' && f.id !== DOTNET_FLOOR_ID)
-    out.verdict(v.verdict, v.counts, { dotnet: dotnetOnly ? (otherWarnings ? 'warnings' : 'clean') : false })
+    // Incomplete only because of a floor (git-bouncer never calls a .NET build, or a build system it doesn't
+    // model, safe): said as that, not as a pat-down that didn't finish.
+    const floorOnly = v.verdict === 'incomplete' && complete && id.complete !== false && gaps.length > 0 && gaps.every(g => isFloor(g.id))
+    const dotnetOnly = floorOnly && gaps.every(g => g.id === DOTNET_FLOOR_ID)
+    const otherWarnings = all.some(f => f.severity === 'medium' && !isFloor(f.id))
+    out.verdict(v.verdict, v.counts, { floor: floorOnly ? (otherWarnings ? 'warnings' : 'clean') : false, dotnet: dotnetOnly })
     if (report?.target?.commit) out.note(`scanned commit ${report.target.commit} (${report.stats?.files ?? '?'} files)`)
 
     if (json) {
-      stdout.write(`${JSON.stringify({ verdict: v.verdict, counts: v.counts, target: target.display, commit: report?.target?.commit ?? null, problems, findings: all })}\n`)
+      // "error" means the tool could not look (no usable report); "incomplete" means it looked and some checks
+      // did not finish, or (sandbox_only) only a floor stands between this repo and a pass.
+      const noReport = !report || report.status !== 'ok'
+      // The scanner that ran is the one in this package (every runtime is given our own sandbox folder), so its
+      // version is ours. The report's own version field is never printed: it comes from the sandbox.
+      emit({
+        verdict: v.verdict, outcome: v.verdict === 'incomplete' && noReport ? 'error' : v.verdict, sandboxOnly: floorOnly,
+        commit: report?.target?.commit, tree: report?.target?.tree, scannerVersion: report ? version : null,
+        reasons: reasons(all, ...(noReport ? [SANDBOX_ERROR] : [])), extra: { counts: v.counts, problems, findings: all },
+      })
       return v.exitCode
     }
     if (cmd.command === 'scan') return v.exitCode
@@ -237,6 +297,8 @@ export async function check(cmd, deps) {
     out.line()
     if (dotnetOnly && report && report.status === 'ok') {
       out.note(`${otherWarnings ? 'Nothing that clearly attacks you was found, but look at the warnings above.' : 'Nothing known-bad was found.'} Because this is a .NET project, git-bouncer doesn't call it safe to build: build and open it only in a throwaway environment (a VM, container or Codespace with no credentials).`)
+    } else if (floorOnly && report && report.status === 'ok') {
+      out.note(`${otherWarnings ? 'Nothing that clearly attacks you was found, but look at the warnings above.' : 'Nothing known-bad was found.'} But opening this project in an IDE, installing its dependencies or building it runs code git-bouncer does not model (see the findings above), so it doesn't call it safe: open and build it only in a throwaway environment (a VM, container or Codespace with no credentials).`)
     } else if (v.verdict === 'incomplete' && report && report.status === 'ok' && !v.counts.critical && !v.counts.high) {
       out.note(`Some checks couldn't finish (${[...new Set(gaps.map(g => g.id))].join(', ') || 'see above'}). Nothing bad was found in what could be checked, but parts of this repo were not checked at all, so this is not a clean result.`)
     }
@@ -246,7 +308,7 @@ export async function check(cmd, deps) {
       const del = CLOUD[runtime.name] || runtime.name === 'codespace' ? true : await prompter.confirm('Delete the sandbox and everything in it?', { defaultYes: true, safeAnswer: true })
       if (!del) {
         keep = true
-        out.note(`Kept. Look around with: ${runtime.name} exec -it ${session.name} sh   (then: ${runtime.name} rm -f ${session.name})`)
+        out.note(`Kept for up to an hour. Look around with: ${runtime.name} exec -it ${session.name} sh   (then: ${runtime.name} rm -f ${session.name})`)
       }
       return v.exitCode
     }

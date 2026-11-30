@@ -96,6 +96,18 @@ test('does not flag real, unrelated names that happen to be close (false positiv
   }
 })
 
+test('a short name with one letter changed for a similar-looking one is a "near" match (1.1.0 audit)', () => {
+  const find = createMatcher(['google', 'github', 'nodejs', 'docker', 'discord', 'microsoft'])
+  assert.deepEqual(find('gooqle'), { match: 'google', kind: 'near' })
+  assert.deepEqual(find('githuh'), { match: 'github', kind: 'near' })
+  assert.deepEqual(find('nodeis'), { match: 'nodejs', kind: 'near' })
+  // Any other changed letter in a short name is a different word, and vowels are left out on purpose.
+  for (const name of ['discard', 'dockar', 'googxe', 'gothub']) assert.equal(find(name), null, name)
+  // A stronger match still wins, and long names keep the plain "changed" kind.
+  assert.equal(find('gooogle').kind, 'extra')
+  assert.equal(find('micrasoft').kind, 'changed')
+})
+
 test('names shorter than four letters are never compared', () => {
   const f = createMatcher(['aws', 'npm', 'git'])
   for (const name of ['aws5', 'awz', 'nprn', 'g1t', 'gitt']) assert.equal(f(name), null, name)

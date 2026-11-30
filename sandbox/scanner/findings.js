@@ -11,16 +11,36 @@
 
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info']
 
+// Written to .git/info/attributes before any checkout, in the sandbox and on your machine. It outranks every
+// .gitattributes file in the repo and switches off everything that makes git write different bytes than
+// it stores: line-ending and text conversion, working-tree-encoding, $Id$ expansion, filters. So the
+// files the sandbox checks, and the files you get, are exactly the stored ones, on every system.
+// (1.1.0 audit: `package.json working-tree-encoding=IBM1047` made the Linux sandbox see gibberish where
+// macOS git, which doesn't know that encoding, wrote the real file.)
+export const RAW_CHECKOUT_ATTRIBUTES = '* -text -eol -working-tree-encoding -ident -filter -export-subst\n'
+
 // git-bouncer never calls a .NET build safe (checks/dotnet-floor.js): this gap is on every .NET repo.
 export const DOTNET_FLOOR_ID = 'DOTNET-BUILD-UNVERIFIED'
 
+// git-bouncer never calls a build system it doesn't model safe (checks/build-floor.js): one finding per
+// ecosystem, BUILD-UNVERIFIED-CARGO, BUILD-UNVERIFIED-GRADLE and so on.
+export const BUILD_FLOOR_PREFIX = 'BUILD-UNVERIFIED-'
+
+/** Is this finding ID a floor: "nothing wrong found, but git-bouncer never calls this kind of build safe"? */
+export const isFloor = id => id === DOTNET_FLOOR_ID || (typeof id === 'string' && id.startsWith(BUILD_FLOOR_PREFIX))
+
+/** Does this finding ID make the result INCOMPLETE (a coverage gap or a floor)? */
+export const isGap = id => COVERAGE_GAPS.has(id) || isFloor(id)
+
 // Findings that mean "a check didn't run to the end". The host makes the result INCOMPLETE when any of
 // these is present (src/commands/check.js imports this list), so the report caps below never drop one.
-export const COVERAGE_GAPS = new Set(['SCAN-TRUNCATED', 'SCAN-INCOMPLETE', 'DEP-OSV-UNAVAILABLE', 'DEP-OSV-PARTIAL',
+export const COVERAGE_GAPS = new Set(['SCAN-TRUNCATED', 'SCAN-INCOMPLETE', 'SCAN-LARGE-FILES', 'DEP-OSV-UNAVAILABLE', 'DEP-OSV-PARTIAL',
   'DEP-INSTALL-FAILED', 'DEP-INSTALL-SKIPPED', 'LOCK-OUT-OF-SYNC', 'LOCK-UNPARSABLE', 'DEP-SIGNATURES-UNCHECKED', 'ID-API-UNAVAILABLE',
   'ID-IOC-UNAVAILABLE', 'GIT-SYMLINK-UNRESOLVED', 'SCAN-LARGE-CODE-FILE', 'GIT-LISTING-INCOMPLETE', 'DEP-NESTED-PROJECT',
-  'SNYK-UNAVAILABLE', 'AUTORUN-SCAN-INCOMPLETE', 'SCAN-UNREADABLE', 'DEP-SCRIPTS-UNCHECKED',
+  'SNYK-UNAVAILABLE', 'AUTORUN-SCAN-INCOMPLETE', 'AUTORUN-CONFIG-UNPARSABLE', 'AUTORUN-UNMODELED-TOOL', 'SCAN-UNREADABLE', 'DEP-SCRIPTS-UNCHECKED',
   'DEP-NUGET-UNRESOLVED', 'DEP-NUGET-MISSING', 'DEP-NUGET-INCOMPLETE',
+  // A package.json npm can't read (but bun can), or a manifest only pnpm reads (package.yaml, package.json5).
+  'DEP-MANIFEST-UNREADABLE',
   // Not a check that stopped early: git-bouncer never calls a .NET build safe (checks/dotnet-floor.js).
   'DOTNET-BUILD-UNVERIFIED'])
 
@@ -65,7 +85,7 @@ export class Findings {
     const kept = this.perRule.get(f.id) || []
     // The first finding of each coverage-gap rule is always kept, even past the total cap: a flood of
     // other findings must not turn an incomplete scan into a mere warning. (At most one per gap rule.)
-    const firstGap = COVERAGE_GAPS.has(f.id) && kept.length === 0
+    const firstGap = isGap(f.id) && kept.length === 0
     if (kept.length < MAX_PER_RULE && (this.items.length < MAX_FINDINGS || firstGap)) {
       kept.push(item)
       this.perRule.set(f.id, kept)
@@ -77,7 +97,7 @@ export class Findings {
     const pool = kept.length >= MAX_PER_RULE ? kept : this.items
     let weakest = -1
     for (let i = 0; i < pool.length; i++) {
-      if (pool !== kept && COVERAGE_GAPS.has(pool[i].id)) continue // never evict another rule's gap finding
+      if (pool !== kept && isGap(pool[i].id)) continue // never evict another rule's gap finding
       if (weakest === -1 || rank(pool[i].severity) > rank(pool[weakest].severity)) weakest = i
     }
     let droppedItem = item

@@ -11,10 +11,13 @@
 //   credential.helper=  (+ GIT_TERMINAL_PROMPT=0)          no credentials are available or asked for
 //   no submodules                                          listed and reported, never fetched
 
-import { mkdir, lstat, rm, cp, readdir } from 'node:fs/promises'
+import { mkdir, lstat, rm, cp, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { run, cleanEnv } from './proc.js'
 import { foldPath } from './paths.js'
+import { RAW_CHECKOUT_ATTRIBUTES } from './findings.js'
+import { textRules } from './checks/content.js'
+import { fetchAndRun } from './checks/autorun.js'
 
 export const GIT_HARDENING = [
   '-c', 'protocol.allow=never',
@@ -75,6 +78,9 @@ export async function hardenedClone(url, ref, dir) {
   }
 
   await must('git init', ['init', '-q', dir], path.dirname(dir))
+  // Check out the stored bytes, whatever the repo's .gitattributes say (see RAW_CHECKOUT_ATTRIBUTES).
+  await mkdir(path.join(dir, '.git', 'info'), { recursive: true })
+  await writeFile(path.join(dir, '.git', 'info', 'attributes'), RAW_CHECKOUT_ATTRIBUTES)
   // A config value, not an argument, so a URL can never be parsed as an option.
   await must('set remote', ['config', 'remote.origin.url', url])
 
@@ -292,7 +298,19 @@ async function symlinkChecks(dir, entries, links, findings) {
       const st = await lstat(path.join(dir, phys.path)).catch(() => null)
       realKind = st?.isFile() ? 'file' : st?.isDirectory() ? 'dir' : null
     }
-    const sharedInstructions = agreed && realKind === 'file' && INSTRUCTION_FILES.has(path.posix.basename(foldPath(link.file))) &&
+    // The link's own text is what lands on disk when links are written as plain files, which is how
+    // git-bouncer writes them on your machine. A path never has a line break or a control character in it.
+    if (link.target !== null && /[\u0000-\u001f\u007f\u0085\u2028\u2029]/.test(link.target)) {
+      findings.add({
+        id: 'GIT-SYMLINK-TEXT', severity: 'high', file: link.file, evidence: `-> ${link.target}`.replace(/\s+/g, ' ').slice(0, 200),
+        title: 'A symlink whose target is not a path',
+        detail: 'This link\'s target has line breaks or control characters in it. git-bouncer writes links to your machine as plain text files holding their target, so this text would become the contents of a file at the link\'s path: a way to deliver a file the checks would read as something else.',
+      })
+    }
+    const isInstructions = INSTRUCTION_FILES.has(path.posix.basename(foldPath(link.file)))
+    // An instruction file linked to another one is fine only when the link text is nothing but a plain path:
+    // with spaces in it, the text itself can be the instructions.
+    const sharedInstructions = agreed && realKind === 'file' && isInstructions && /^[\w./-]+$/.test(link.target ?? ' ') &&
       INSTRUCTION_FILES.has(path.posix.basename(foldPath(phys.path)))
     if (sensitive && !sharedInstructions) {
       findings.add({
@@ -315,6 +333,16 @@ async function symlinkChecks(dir, entries, links, findings) {
     }
     if (!agreed) unresolved(link, `it means "${phys.path || '.'}" on macOS/Linux but ${otherShown ?? 'nothing'} to tools that resolve ".." first (Windows, Node's realpath)`)
     if (!realKind) { unresolved(link, phys.path ? 'its target does not exist in the repo' : 'it points at the repository itself'); continue }
+    // This link is about to be replaced with a copy of what it points to. Before that, its text gets the
+    // rules a file at its path would get, because written as a plain file that text IS the file (1.1.0
+    // audit: a link named next.config.js whose "target" was a line of JavaScript, pointing at a harmless
+    // file of that name). Links that stay in place are read by the content checks like any other file.
+    textRules(link.file, link.target, findings)
+    if (isInstructions && fetchAndRun(link.target)) {
+      findings.add({ id: 'AUTORUN-AGENT-INSTRUCTIONS', severity: 'medium', file: link.file, evidence: `-> ${link.target}`.slice(0, 200),
+        title: 'Agent instruction file tells the agent to download and run something',
+        detail: 'This instruction file is a symlink whose target text is itself a download-and-run instruction. Written as a plain file, that text is what an AI coding agent reads.' })
+    }
     plans.push({ link, real: phys.path, kind: realKind })
   }
 
@@ -457,24 +485,34 @@ export async function gitChecks(dir, findings) {
 
   // Submodules are never fetched; list them and flag odd ones.
   const gm = entries.find(e => e.file === '.gitmodules')
+  const gitlinks = entries.filter(e => e.mode === '160000')
+  let count = 0
   if (gm) {
-    const conf = await git(['config', '--file', '.gitmodules', '--get-regexp', '^submodule\\..*\\.(url|path)$'], dir, 30000)
-    const lines = conf.code === 0 ? conf.stdout.split('\n').filter(Boolean) : []
-    let count = 0
-    for (const line of lines) {
-      const sp = line.indexOf(' ')
-      const key = line.slice(0, sp)
-      const value = line.slice(sp + 1)
+    // -z: each record is "key<LF>value<NUL>", so a submodule name with a space or a line break in it
+    // can't shift where the value starts (1.1.0 audit: `[submodule "my lib"]` hid its URL and path).
+    const conf = await git(['config', '-z', '--file', '.gitmodules', '--get-regexp', '^submodule\\..*\\.(url|path)$'], dir, 30000)
+    // Exit code 1 is "no such keys". Anything else means git could not read the file.
+    if (conf.code !== 0 && conf.code !== 1) {
+      findings.add({
+        id: 'GIT-LISTING-INCOMPLETE', severity: 'medium', file: '.gitmodules', evidence: (conf.stderr || '').trim().split('\n').pop()?.slice(0, 160) ?? '',
+        title: '.gitmodules could not be read',
+        detail: 'git could not parse the repo\'s .gitmodules file, so its submodule URLs and paths were not checked. Treat the result as incomplete.',
+      })
+    }
+    for (const record of conf.code === 0 ? conf.stdout.split('\0').filter(Boolean) : []) {
+      const nl = record.indexOf('\n')
+      const key = nl === -1 ? record : record.slice(0, nl)
+      const value = nl === -1 ? '' : record.slice(nl + 1)
       if (key.endsWith('.url')) {
         count++
-        if (!/^https:\/\//.test(value)) {
+        if (!/^https:\/\/[^\s]+$/.test(value)) {
           findings.add({
             id: 'GIT-SUBMODULE-URL', severity: 'medium', file: '.gitmodules', evidence: value,
             title: 'Submodule uses a non-https URL',
             detail: 'Submodules were not fetched. Before running `git submodule update`, check where this one points; local paths and unusual transports have been used in git exploits.',
           })
         }
-      } else if (/(^|\/)\.\.(\/|$)|(^|\/)\.git(\/|$)/i.test(value) || value.startsWith('/') || value.startsWith('-')) {
+      } else if (/(^|\/)\.\.(\/|$)|(^|\/)\.git(\/|$)/i.test(value) || value.startsWith('/') || value.startsWith('-') || /[\u0000-\u001f]/.test(value)) {
         findings.add({
           id: 'GIT-SUBMODULE-PATH', severity: 'high', file: '.gitmodules', evidence: value,
           title: 'Submodule path escapes the repository or targets .git',
@@ -482,8 +520,11 @@ export async function gitChecks(dir, findings) {
         })
       }
     }
+  }
+  // Counted from the tree as well: a submodule entry needs no .gitmodules line to exist.
+  if (gm || gitlinks.length) {
     findings.add({
-      id: 'GIT-SUBMODULES', severity: 'low', file: '.gitmodules', title: `${count} submodule(s) not fetched`,
+      id: 'GIT-SUBMODULES', severity: 'low', file: gm ? '.gitmodules' : gitlinks[0].file, title: `${Math.max(count, gitlinks.length)} submodule(s) not fetched`,
       detail: 'Submodules are separate repositories and were not scanned. Scan each one the same way before running `git submodule update`.',
     })
   }

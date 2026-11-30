@@ -144,6 +144,24 @@ const TYPOS = [
   ['clone', '--end-of-options', URL, '\u2015bouncer'],
 ]
 const DID_YOU_MEAN = /Did you mean --bouncer\? Nothing was run\./
+// git's own options before "clone" (1.1.0 audit): `git -c a=b clone -- <url> --bouncer` used to reach the real
+// git, which took --bouncer for the folder name and cloned unchecked. Refused now; neither program runs.
+const PREFIXED = [
+  ['-c', 'a=b', 'clone', '--', URL, '--bouncer'],
+  ['-c', 'a=b', 'clone', URL, '--bouncer'],
+  ['-C', '/tmp', 'clone', URL, '--bouncer'],
+  ['--no-pager', 'clone', '--', URL, '--bouncer'],
+  ['--git-dir', 'clone', 'clone', '--', URL, '--bouncer'], // the first "clone" is --git-dir's value
+  ['-c', 'a=b', '--no-pager', '-C', 'x', 'clone', '--', URL, '-bouncer'], // and look-alikes
+]
+const NO_OPTIONS_BEFORE = /no git options before "clone"\. Nothing was run\./
+// The same options with no --bouncer after "clone", or with another command: straight to git.
+const PREFIXED_PASS_THROUGH = [
+  [['-c', 'a=b', 'clone', URL], `git <-c> <a=b> <clone> <${URL}>`],
+  [['-C', 'clone', 'status', '--bouncer'], 'git <-C> <clone> <status> <--bouncer>'],
+  [['-c', '--bouncer', 'status'], 'git <-c> <--bouncer> <status>'],
+  [['--no-pager', 'log', '--bouncer'], 'git <--no-pager> <log> <--bouncer>'],
+]
 
 const POSIX_SHELLS = [
   // -f / --norc --noprofile: don't read the test machine's own startup files.
@@ -191,6 +209,21 @@ for (const [shell, argvFor] of POSIX_SHELLS) {
     }
   })
 
+  test(`${shell}: git options before clone plus --bouncer stop with an error; neither git nor git-bouncer runs`, { skip }, t => {
+    const bin = fakeBin(t)
+    for (const args of PREFIXED) {
+      const r = run(bin, args, { prelude: 'set -u' })
+      assert.equal(r.out, '', JSON.stringify(args))
+      assert.match(r.err, NO_OPTIONS_BEFORE, JSON.stringify(args))
+      assert.equal(r.code, 2, JSON.stringify(args))
+    }
+    for (const [args, want] of PREFIXED_PASS_THROUGH) {
+      const r = run(bin, args)
+      assert.equal(r.out, `${want}\n`, JSON.stringify(args))
+      assert.equal(r.err, '', JSON.stringify(args))
+    }
+  })
+
   test(`${shell}: exit codes come back unchanged, from git and from git-bouncer`, { skip }, t => {
     const bin = fakeBin(t)
     assert.equal(run(bin, ['status'], { exit: 3 }).code, 3)
@@ -235,6 +268,17 @@ test('fish: passes everything else through, reroutes git clone ... --bouncer, re
     assert.match(r.err, DID_YOU_MEAN, JSON.stringify(args))
     assert.equal(r.code, 2, JSON.stringify(args))
   }
+  for (const args of PREFIXED) {
+    const r = run(args)
+    assert.equal(r.out, '', JSON.stringify(args))
+    assert.match(r.err, NO_OPTIONS_BEFORE, JSON.stringify(args))
+    assert.equal(r.code, 2, JSON.stringify(args))
+  }
+  for (const [args, want] of PREFIXED_PASS_THROUGH) {
+    const r = run(args)
+    assert.equal(r.out, `${want}\n`, JSON.stringify(args))
+    assert.equal(r.err, '', JSON.stringify(args))
+  }
   assert.equal(run(['status'], 3).code, 3)
   assert.equal(run(['clone', 'x', '--bouncer'], 5).code, 5)
 })
@@ -244,6 +288,7 @@ test('fish: passes everything else through, reroutes git clone ... --bouncer, re
 const REFUSED = 'git-bouncer: put "git clone <url> --bouncer" on a line by itself. Nothing was run.'
 const MISTYPED = 'git-bouncer: an argument looks like --bouncer typed with a different dash (copy-paste often does this). Did you mean --bouncer? Nothing was run.'
 const refusal = message => `$global:LASTEXITCODE = 2; Write-Error '${message}'`
+const OPTIONS_FIRST = 'git-bouncer: "--bouncer" only works as "git clone <url> --bouncer", with no git options before "clone". Nothing was run.'
 const LINES = [
   [`git clone ${URL} --bouncer`, `git-bouncer clone ${URL}`],
   [`git clone --bouncer ${URL} my-dir`, `git-bouncer clone ${URL} my-dir`],
@@ -271,6 +316,11 @@ const LINES = [
   ['git clone -- a \u2013-bouncer', refusal(MISTYPED)],
   ['git clone a \uFF0D\uFF0Dbouncer', refusal(MISTYPED)],
   ['git clone a \u2014bouncer; ls', refusal(REFUSED)],
+  [`git -c a=b clone -- ${URL} --bouncer`, refusal(OPTIONS_FIRST)],
+  [`git -C dir clone ${URL} --bouncer`, refusal(OPTIONS_FIRST)],
+  [`git --no-pager clone -- ${URL} -bouncer`, refusal(OPTIONS_FIRST)],
+  [`git -c a=b clone ${URL}`, null],
+  ['git -C clone status --bouncer', null],
   ['git clone a --bouncer "unterminated', null], // a parse error: PowerShell won't run it anyway
   ['', null],
 ]

@@ -158,13 +158,13 @@ test('assertScanInputs refuses values a shell or a YAML file could give meaning 
 })
 
 test('the scanner gets its nonce on stdin, never as an argument', () => {
-  assert.deepEqual(scannerCommand({ url: URL_, ref: 'v1' }), ['node', '/opt/bouncer/scanner/main.js', `--url=${URL_}`, '--ref=v1', '--nonce-stdin'])
-  assert.deepEqual(scannerCommand({ url: URL_, ref: null }), ['node', '/opt/bouncer/scanner/main.js', `--url=${URL_}`, '--nonce-stdin'])
+  assert.deepEqual(scannerCommand({ url: URL_, ref: 'v1' }), ['/opt/scan-node', '/opt/bouncer/scanner/main.js', `--url=${URL_}`, '--ref=v1', '--nonce-stdin'])
+  assert.deepEqual(scannerCommand({ url: URL_, ref: null }), ['/opt/scan-node', '/opt/bouncer/scanner/main.js', `--url=${URL_}`, '--nonce-stdin'])
 })
 
 test('cloud sandboxes use the local runtime\'s hardening flags, from the one place they are defined', () => {
   const flags = sandboxFlags()
-  assert.deepEqual(runArgs({ name: 'n', image: 'img' }), ['run', '--detach', '--name', 'n', ...flags, 'img'])
+  assert.deepEqual(runArgs({ name: 'n', image: 'img' }), ['run', '--detach', '--rm', '--name', 'n', ...flags, 'img'])
   assert.deepEqual(sandboxRunArgs(), ['run', '--rm', ...flags, SANDBOX_IMAGE])
   assert.deepEqual(sandboxRunArgs({ interactive: true }), ['run', '--rm', '--interactive', ...flags, SANDBOX_IMAGE])
   for (const f of ['--init', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--read-only', '--pull=never']) assert.ok(flags.includes(f), f)
@@ -341,7 +341,7 @@ ${FLAGS_YAML}
       - "--interactive"
 ${FLAGS_YAML}
       - "git-bouncer-sandbox:scan"
-      - "node"
+      - "/opt/scan-node"
       - "/opt/bouncer/scanner/main.js"
       - "--url=https://github.com/someone/take-home-test.git"
       - "--ref=v1.2.3"
@@ -666,7 +666,7 @@ phases:
       - "iptables -I DOCKER-USER -d 169.254.170.2/32 -j REJECT"
       - "docker build --tag=git-bouncer-sandbox:scan ."
       - ${JSON.stringify(`docker run --rm ${FLAGS_SH} git-bouncer-sandbox:scan node -e '${CANARY_JS}' any-answer`)}
-      - ${JSON.stringify(`printf '%s\\n' "$GIT_BOUNCER_NONCE" | docker run --rm --interactive ${FLAGS_SH} git-bouncer-sandbox:scan node /opt/bouncer/scanner/main.js --url="$GIT_BOUNCER_URL" --ref="$GIT_BOUNCER_REF" --nonce-stdin`)}
+      - ${JSON.stringify(`printf '%s\\n' "$GIT_BOUNCER_NONCE" | docker run --rm --interactive ${FLAGS_SH} git-bouncer-sandbox:scan /opt/scan-node /opt/bouncer/scanner/main.js --url="$GIT_BOUNCER_URL" --ref="$GIT_BOUNCER_REF" --nonce-stdin`)}
 `
 
 test('aws: the generated buildspec, exactly, with and without a ref', () => {

@@ -15,7 +15,7 @@ That's the whole interface for most people. Everything else is optional:
 |---|---|
 | `bouncer clone <url> [dir]` | ID check → sandbox pat-down → asks before cloning to your machine and installing dependencies |
 | `git bouncer <url> [dir]` | Same, as a git subcommand (the package ships a `git-bouncer` binary, and git finds `git-*` programs on your PATH automatically) |
-| `bouncer scan <url>` | Check only, never touch your disk. Exit code 0 = let in, 1 = turned away, 3 = warnings, 2 = incomplete or an error (every .NET repo is at least incomplete). Good for scripts. |
+| `bouncer scan <url>` | Check only, never touch your disk. Exit code 0 = let in, 1 = turned away, 3 = warnings, 2 = incomplete or an error (every .NET repo, and every repo with a build system git-bouncer doesn't model, is at least incomplete). Good for scripts. |
 | `bouncer doctor` | Shows which sandbox runtimes it found and what it would use |
 | `bouncer shell-init` | Prints an opt-in shell function so `git clone <url> --bouncer` works too |
 

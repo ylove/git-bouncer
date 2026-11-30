@@ -61,8 +61,9 @@ test('the container flags are the hardened set, with no mounts and no environmen
 })
 
 test('only npm is installed automatically, lockfile-exact, with an ignore-scripts variant', () => {
-  assert.deepEqual(installCommand('npm', { ignoreScripts: false }), ['npm', ['ci']])
-  assert.deepEqual(installCommand('npm', { ignoreScripts: true }), ['npm', ['ci', '--ignore-scripts']])
+  // --allow-git=none: host npm never fetches a git dependency (1.1.0 audit, HOST-01).
+  assert.deepEqual(installCommand('npm', { ignoreScripts: false }), ['npm', ['ci', '--allow-git=none']])
+  assert.deepEqual(installCommand('npm', { ignoreScripts: true }), ['npm', ['ci', '--ignore-scripts', '--allow-git=none']])
   for (const kind of ['yarn', 'pnpm', 'bun', 'none']) assert.equal(installCommand(kind, {}), null, kind)
   assert.match(manualInstallHint('pnpm'), /--ignore-scripts/)
 })
@@ -235,4 +236,24 @@ test('.NET projects are never restored automatically, and the handoff says why',
   assert.ok(dotnetHandoffNote({ kind: 'npm', dotnet: true }), 'a repo with both npm and .NET projects gets the note too')
   const { report } = extractReport(frame(good({ packageManager: { kind: 'dotnet', dotnet: true, installed: false } })), N)
   assert.deepEqual(report.packageManager, { kind: 'dotnet', lockfile: null, generatedLockfile: false, installed: false, dotnet: true })
+})
+
+// 1.1.0 audit (HOST-01): a registry package that ships its own npm-shrinkwrap.json makes npm install what
+// that file lists (another server's tarball, a git repository), which this lockfile never shows.
+test('lockfileNotRegistryOnly refuses a package that brings its own lockfile (hasShrinkwrap)', async () => {
+  const { lockfileNotRegistryOnly, validateGeneratedLockfile, HandoffError } = await import('../src/handoff.js')
+  const entry = extra => ({ version: '1.0.0', resolved: 'https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz', integrity: `sha512-${'A'.repeat(86)}==`, ...extra })
+  const lock = extra => JSON.stringify({ lockfileVersion: 3, packages: { '': { name: 'x' }, 'node_modules/left-pad': entry(extra) } })
+  assert.equal(lockfileNotRegistryOnly(lock({})), null)
+  assert.equal(lockfileNotRegistryOnly(lock({ hasShrinkwrap: false })), null)
+  for (const flag of [true, 'true', 1, {}, null]) {
+    assert.match(lockfileNotRegistryOnly(lock({ hasShrinkwrap: flag })), /brings its own lockfile/, JSON.stringify(flag))
+    assert.throws(() => validateGeneratedLockfile(lock({ hasShrinkwrap: flag })), HandoffError)
+  }
+})
+
+// 1.1.0 audit (HOST-03): pnpm runs the pnpmfile a pnpm-workspace.yaml names, even with --ignore-scripts.
+test('the pnpm command git-bouncer suggests never runs a pnpmfile', async () => {
+  const { manualInstallHint } = await import('../src/handoff.js')
+  assert.match(manualInstallHint('pnpm'), /--ignore-scripts --ignore-pnpmfile/)
 })

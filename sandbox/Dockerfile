@@ -38,7 +38,15 @@ LABEL org.opencontainers.image.title="git-bouncer sandbox" \
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
- && useradd --uid 10001 --user-group --no-create-home --home-dir /tmp --shell /usr/sbin/nologin scan
+ && useradd --uid 10001 --user-group --no-create-home --home-dir /tmp --shell /usr/sbin/nologin scan \
+ # No program in the image keeps a setuid or setgid bit (no-new-privileges already neutralises them).
+ && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
+ # The scanner runs from a copy of node that the sandbox user can execute but not read. Linux makes a
+ # process started from an unreadable program "non-dumpable": other processes of the same user (git, npm,
+ # osv-scanner, anything they are tricked into starting) cannot read its memory, attach to it, or open
+ # its files through /proc. The scanner holds the report nonce and the pipe the report travels on, so a
+ # process in the sandbox cannot learn the nonce or write a forged report in the scanner's place.
+ && install -o root -g root -m 0111 "$(command -v node)" /opt/scan-node
 COPY --from=fetch /osv-scanner /usr/local/bin/osv-scanner
 COPY osv-scanner.toml /opt/bouncer/osv-scanner.toml
 COPY scanner/ /opt/bouncer/scanner/
@@ -47,4 +55,5 @@ USER 10001:10001
 WORKDIR /work
 HEALTHCHECK NONE
 # The host starts this idle process, runs the scanner with `exec`, reads results, then removes the container.
-CMD ["sleep", "infinity"]
+# One hour at most: a sandbox that the host never removed (a crash, a kill -9) ends on its own.
+CMD ["sleep", "3600"]

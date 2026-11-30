@@ -121,23 +121,32 @@ async function main() {
     }
     await timed('git', () => gitChecks(values.dir, findings))
   }
-  log('content checks')
-  report.stats = await timed('content', () => contentChecks(values.dir, findings))
-  log('auto-run checks')
-  await timed('autorun', () => autorunChecks(values.dir, findings))
+  // Each phase on its own: one that throws is recorded (the report's status becomes "error", so the result
+  // is incomplete), and the phases after it still run. A crash in the .NET phase used to cancel the
+  // dependency phase too, so a known-malicious npm package went unreported (1.1.0 audit, D-06).
+  const phase = async (name, label, fn, fallback) => {
+    log(label)
+    try { return await timed(name, fn) } catch (e) {
+      const why = `the ${label} crashed: ${e && e.message ? e.message : String(e)}`.slice(0, 400)
+      log(why)
+      report.status = 'error'
+      report.error = report.error ? `${report.error}; ${why}`.slice(0, 400) : why
+      return fallback
+    }
+  }
+  report.stats = await phase('content', 'content checks', () => contentChecks(values.dir, findings), null)
+  await phase('autorun', 'auto-run checks', () => autorunChecks(values.dir, findings))
   // .NET (1.1.0): project files as text, NuGet packages downloaded from nuget.org and read as data.
   // Before the npm install, so the walk sees only what the repo committed; its resolved packages go
   // to the OSV check below as one more lockfile.
-  log('.NET checks')
-  const dotnet = await timed('dotnet', () => dotnetChecks(values.dir, findings))
-  log('dependency checks')
+  const dotnet = await phase('dotnet', '.NET checks', () => dotnetChecks(values.dir, findings), { found: false, osvLockfile: null, cleanup: async () => {} })
   try {
-    report.packageManager = await timed('dependencies', () => dependencyChecks(values.dir, findings, {
+    report.packageManager = await phase('dependencies', 'dependency checks', () => dependencyChecks(values.dir, findings, {
       osvBin: values.osv, osvConfig: values['osv-config'], skipInstall: values['skip-install'],
       extraLockfiles: dotnet.osvLockfile ? [dotnet.osvLockfile] : [],
-    }))
+    }), null)
   } finally { await dotnet.cleanup() }
-  if (dotnet.found) {
+  if (dotnet.found && report.packageManager) {
     report.packageManager.dotnet = true
     if (report.packageManager.kind === 'none') report.packageManager.kind = 'dotnet'
   }

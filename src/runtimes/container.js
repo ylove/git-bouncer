@@ -32,8 +32,16 @@ const MINIMAL_ENV = () => {
 
 /** The exact `run` flags. Exported so tests (and curious readers) can see them in one place. */
 export function runArgs({ name, image, workSize = '3g' }) {
-  return ['run', '--detach', '--name', name, ...sandboxFlags({ workSize }), image]
+  // --rm: when the sandbox's idle process ends (an hour at most), the engine removes the container itself.
+  return ['run', '--detach', '--rm', '--name', name, ...sandboxFlags({ workSize }), image]
 }
+
+/**
+ * The node the scanner runs from, inside the image: executable but unreadable by the sandbox user, which
+ * makes the scanner's process non-dumpable (see sandbox/Dockerfile). Nothing else in the sandbox can read
+ * its memory or write to its output.
+ */
+export const SCANNER_NODE = '/opt/scan-node'
 
 /**
  * The hardening every sandbox gets, local or in the cloud (src/runtimes/gcp.js and aws.js use this
@@ -56,6 +64,11 @@ export function sandboxFlags({ workSize = '3g' } = {}) {
     '--memory', '4g',
     '--cpus', '2',
     '--network', 'bridge',
+    // Nothing the sandbox prints is kept by the engine: a process in it could otherwise fill the engine's
+    // disk through the container log, outside every size limit above.
+    '--log-driver', 'none',
+    // No swap on top of the memory limit.
+    '--memory-swap', '4g',
     '--pull=never',
   ]
 }
@@ -80,14 +93,28 @@ export async function sandboxHash(dir = SANDBOX_DIR) {
   return h.digest('hex').slice(0, 16)
 }
 
+// A sandbox image older than this is built again: its base is pinned, but the system packages installed
+// on top (git among them) are whatever was current on the day it was built.
+export const IMAGE_MAX_AGE_DAYS = 14
+const IMAGE_ID = /^(sha256:)?[0-9a-f]{64}$/
+
+/** When an image was built, in ms, from Docker's ("2026-11-20T10:00:00.123456789Z") or Podman's ("2026-11-20 10:00:00.123 +0000 UTC") text. */
+export function parseImageDate(text) {
+  const m = /^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:\.\d+)?\s*(Z|[+-]\d\d:?\d\d)?/.exec(String(text).trim())
+  if (!m) return null
+  const zone = !m[3] || m[3] === 'Z' ? 'Z' : m[3].includes(':') ? m[3] : `${m[3].slice(0, 3)}:${m[3].slice(3)}`
+  const ms = Date.parse(`${m[1]}T${m[2]}${zone}`)
+  return Number.isFinite(ms) ? ms : null
+}
+
 /**
  * @param {'docker'|'podman'} engine
- * @param {{exec?: typeof run, onLog?: (s: string) => void}} [opts]
+ * @param {{exec?: typeof run, onLog?: (s: string) => void, now?: () => number}} [opts]
  */
-export function createContainerRuntime(engine, { exec = run, onLog = () => {} } = {}) {
+export function createContainerRuntime(engine, { exec = run, onLog = () => {}, retryMs = 500, now = Date.now } = {}) {
   if (engine !== 'docker' && engine !== 'podman') throw new Error(`unknown engine ${engine}`)
   // The engine is found once, on trusted PATH entries only (never the current folder or node_modules).
-  let bin
+  let bin = exec === run ? undefined : engine // a replaced exec (tests) needs no real program
   const cli = async (args, o = {}) => {
     if (bin === undefined) bin = (await which(engine)) ?? null
     if (!bin) return { code: -1, stdout: '', stderr: `${engine} not found`, error: Object.assign(new Error(`${engine} not found`), { code: 'ENOENT' }) }
@@ -106,18 +133,43 @@ export function createContainerRuntime(engine, { exec = run, onLog = () => {} } 
         : 'docker is installed but the Docker engine is not running (start Docker Desktop, Colima or the docker service)' }
     },
 
+    /**
+     * The sandbox image for this version, if it has been built: its tag, content ID and build time.
+     * @returns {Promise<{tag: string, id: string|null, created: number|null, ageDays: number|null, stale: boolean}>}
+     */
+    async imageInfo(version) {
+      const tag = `git-bouncer-sandbox:${version}-${await sandboxHash()}`
+      const inspect = await cli(['image', 'inspect', '--format', '{{.Id}}\t{{.Created}}', tag], { timeoutMs: 30_000 })
+      const [id = '', created = ''] = inspect.code === 0 ? inspect.stdout.trim().split('\t') : []
+      // Docker prints "sha256:<hex>", Podman prints just "<hex>"; both start a container by ID.
+      if (!IMAGE_ID.test(id)) return { tag, id: null, created: null, ageDays: null, stale: false }
+      const at = parseImageDate(created)
+      const ageDays = at === null ? null : Math.max(0, Math.floor((now() - at) / 86_400_000))
+      return { tag, id, created: at, ageDays, stale: ageDays !== null && ageDays > IMAGE_MAX_AGE_DAYS }
+    },
+
     /** Build (or reuse) the image and return its content ID; containers are started by ID, not by tag. */
     async ensureImage(version) {
-      const tag = `git-bouncer-sandbox:${version}-${await sandboxHash()}`
-      const inspect = await cli(['image', 'inspect', '--format', '{{.Id}}', tag], { timeoutMs: 30_000 })
-      // Docker prints "sha256:<hex>", Podman prints just "<hex>"; both start a container by ID.
-      if (inspect.code === 0 && /^(sha256:)?[0-9a-f]{64}$/.test(inspect.stdout.trim())) return inspect.stdout.trim()
+      const have = await this.imageInfo(version)
+      const { tag } = have
+      if (have.id && !have.stale) return have.id
+      const build = extra => cli(['build', ...extra, '--tag', tag, '--label', LABEL, SANDBOX_DIR], { timeoutMs: 20 * 60_000, onStderr: s => onLog(s.trimEnd()) })
+      if (have.id) {
+        // Built more than IMAGE_MAX_AGE_DAYS ago: build it again from scratch so its packages are current.
+        // If that can't be done right now (no network), the image that is there is still used.
+        onLog(`The sandbox image is ${have.ageDays} days old: building it again so its system packages are current (about a minute)...`)
+        const again = await build(['--no-cache'])
+        const fresh = again.code === 0 ? await this.imageInfo(version) : null
+        if (fresh?.id) return fresh.id
+        onLog('Could not rebuild the sandbox image now; using the existing one.')
+        return have.id
+      }
       onLog('Building the sandbox image (first run only, about a minute)...')
-      const b = await cli(['build', '--tag', tag, '--label', LABEL, SANDBOX_DIR], { timeoutMs: 20 * 60_000, onStderr: s => onLog(s.trimEnd()) })
+      const b = await build([])
       if (b.code !== 0) throw new Error(`could not build the sandbox image: ${(b.stderr || b.stdout).trim().split('\n').slice(-3).join(' ')}`)
-      const id = (await cli(['image', 'inspect', '--format', '{{.Id}}', tag], { timeoutMs: 30_000 })).stdout.trim()
-      if (!/^(sha256:)?[0-9a-f]{64}$/.test(id)) throw new Error('could not read the sandbox image ID after building it')
-      return id
+      const built = await this.imageInfo(version)
+      if (!built.id) throw new Error('could not read the sandbox image ID after building it')
+      return built.id
     },
 
     /** Remove sandboxes left behind by a crashed or killed run (older than two hours, ours only). */
@@ -143,10 +195,10 @@ export function createContainerRuntime(engine, { exec = run, onLog = () => {} } 
       const started = await cli(runArgs({ name, image }), { timeoutMs: 60_000 })
       if (started.code !== 0) throw Object.assign(new Error(`could not start the sandbox: ${started.stderr.trim().split('\n').pop()}`), { session })
       // The nonce goes in on stdin: arguments are visible to every process in the container (/proc/*/cmdline).
-      const scanArgs = ['exec', '--interactive', name, 'node', '/opt/bouncer/scanner/main.js', '--url', url, '--nonce-stdin']
+      const scanArgs = ['exec', '--interactive', name, SCANNER_NODE, '/opt/bouncer/scanner/main.js', '--url', url, '--nonce-stdin']
       if (ref) scanArgs.push('--ref', ref)
       const r = await cli(scanArgs, { timeoutMs: 30 * 60_000, input: `${nonce}\n`, onStderr: s => onLog(s.trimEnd()) })
-      return { reportText: r.stdout, exitCode: r.code, timedOut: r.timedOut, session }
+      return { reportText: r.stdout, exitCode: r.code, timedOut: r.timedOut, truncated: r.truncated === true, session }
     },
 
     /** Read a file the scanner left in /work/repo (e.g. a lockfile generated in the sandbox). */
@@ -157,9 +209,21 @@ export function createContainerRuntime(engine, { exec = run, onLog = () => {} } 
       return r.stdout
     },
 
+    /**
+     * Remove the sandbox, and make sure it is gone: an interrupt can arrive while the engine is still
+     * creating the container, so one `rm` can come too early. Throws when it is still there at the end.
+     */
     async destroy(session) {
       if (!session) return
-      await cli(['rm', '--force', '--volumes', session.name], { timeoutMs: 60_000 })
+      let last = ''
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt) await new Promise(resolve => setTimeout(resolve, retryMs))
+        const rm = await cli(['rm', '--force', '--volumes', session.name], { timeoutMs: 60_000, keepOnSignal: true })
+        const left = await cli(['ps', '--all', '--quiet', '--filter', `name=^${session.name}$`], { timeoutMs: 30_000, keepOnSignal: true })
+        if (left.code === 0 && left.stdout.trim() === '') return
+        last = (rm.stderr || left.stderr || '').trim().split('\n').pop() || ''
+      }
+      throw new Error(`could not remove the sandbox ${session.name}${last ? `: ${last}` : ''}. Remove it with: ${engine} rm -f ${session.name}`)
     },
 
     describe() { return `${engine} (local, locked-down container)` },

@@ -6,6 +6,7 @@
 
 import { spawn } from 'node:child_process'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 
 const MAX_OUTPUT = 32 * 1024 * 1024 // 32 MiB: npm/osv JSON for big trees can be large
 
@@ -61,6 +62,10 @@ export function run(cmd, args, { cwd, env = cleanEnv(), timeoutMs = 10 * 60 * 10
     let stderr = ''
     let truncated = false
     let timedOut = false
+    // Output arrives in chunks that can end in the middle of a multi-byte character. A decoder per stream
+    // keeps the unfinished bytes for the next chunk; decoding each chunk on its own would turn a file
+    // name like "café" in `git ls-files` output into replacement characters.
+    const decoders = { out: new StringDecoder('utf8'), err: new StringDecoder('utf8') }
     let child
     try {
       // detached: the child leads its own process group, so a timeout can kill everything it started
@@ -81,7 +86,7 @@ export function run(cmd, args, { cwd, env = cleanEnv(), timeoutMs = 10 * 60 * 10
         outBytes += buf.length
         return
       }
-      const s = buf.toString('utf8')
+      const s = decoders[which].write(buf)
       if (which === 'out') {
         if (stdout.length + s.length > MAX_OUTPUT) { truncated = true; return }
         stdout += s

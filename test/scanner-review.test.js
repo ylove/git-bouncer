@@ -106,7 +106,8 @@ test('[high] Python: a UTF-7 source encoding and os.system("curl | sh") in conft
 })
 
 test('[high] code stored in Git LFS is flagged', async () => {
-  const r = await content({ 'tailwind.config.js': 'version https://git-lfs.github.com/spec/v1\noid sha256:ab\nsize 10\n', 'img/a.png': 'version https://git-lfs.github.com/spec/v1\noid sha256:cd\nsize 9\n' })
+  const pointer = hex => `version https://git-lfs.github.com/spec/v1\noid sha256:${hex.repeat(32)}\nsize 10\n`
+  const r = await content({ 'tailwind.config.js': pointer('ab'), 'img/a.png': pointer('cd') })
   assert.ok(has(r, 'LFS-CODE', 'high'), ids(r))
   assert.ok(!r.some(f => f.file === 'img/a.png' && f.severity !== 'info'), ids(r))
 })

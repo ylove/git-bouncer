@@ -122,3 +122,23 @@ test('a sandbox that cannot start is a clear error (exit 2), not an internal cra
   assert.match(r.err, /The sandbox could not run: the Codespace did not start/)
   assert.doesNotMatch(r.err, /internal error/)
 })
+
+// Issue #37: a valid report is not enough when the run that printed it timed out or failed.
+for (const [what, extra] of [['timed out', { timedOut: true, exitCode: -1 }], ['timed out with exit code 0', { timedOut: true, exitCode: 0 }], ['ended with a non-zero exit code', { exitCode: 137 }], ['ended with no exit code at all', { exitCode: null }]]) {
+  test(`a clean report from a sandbox run that ${what} is incomplete, not a pass`, async () => {
+    const idCheck = async () => ({ findings: [], facts: {}, complete: true })
+    const runtime = { ...neverUsedRuntime, scan: async ({ nonce }) => ({ reportText: frame(nonce), session: { name: 'x' }, ...extra }) }
+    const r = await run(['scan', 'owner/repo', '--no-snyk', '--json'], { idCheck, runtime })
+    const result = JSON.parse(r.out.trim())
+    assert.equal(result.verdict, 'incomplete')
+    assert.ok(result.findings.some(f => f.id === 'SCAN-INCOMPLETE'))
+    assert.equal(r.code, EXIT.ERROR)
+  })
+}
+
+test('a clean report from a run that ended normally (exit code 0, no timeout) is still a pass', async () => {
+  const idCheck = async () => ({ findings: [], facts: {}, complete: true })
+  const runtime = { ...neverUsedRuntime, scan: async ({ nonce }) => ({ reportText: frame(nonce), session: { name: 'x' }, exitCode: 0, timedOut: false }) }
+  const r = await run(['scan', 'owner/repo', '--no-snyk', '--json'], { idCheck, runtime })
+  assert.equal(JSON.parse(r.out.trim()).verdict, 'pass')
+})

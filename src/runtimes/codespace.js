@@ -119,7 +119,21 @@ export function createArgs({ branch = 'main', machine = 'basicLinux32gb', displa
 // ssh options for every session: no agent, X11 or port forwarding and no local commands, whatever the
 // user's ~/.ssh/config says (gh runs the system ssh, which reads it). A forwarded agent would put the
 // user's SSH keys within reach of anything in the VM.
-export const SSH_OPTIONS = ['-a', '-x', '-T', '-o', 'ClearAllForwardings=yes', '-o', 'PermitLocalCommand=no']
+// SetEnv: ssh uses the first SetEnv it reads, and the command line is read first, so naming one harmless
+// variable here means a SetEnv in ~/.ssh/config sends nothing into the VM.
+// SendEnv can't be cleared the same way (a "-NAME" pattern only removes names already read, and the
+// config files are read after the command line). What it sends comes from the user's own environment and
+// config; the scanner starts with `env -i`, so nothing sent this way reaches it.
+export const SSH_OPTIONS = ['-a', '-x', '-T', '-o', 'ClearAllForwardings=yes', '-o', 'PermitLocalCommand=no', '-o', 'SetEnv=GIT_BOUNCER=1']
+
+/**
+ * Every gh call talks to github.com, whatever GH_HOST or a GitHub Enterprise login says (as the ID
+ * check's gh calls do): `gh api` and `gh auth status` get --hostname, and the rest read GH_HOST.
+ */
+export function pinnedToGitHub(args, env = process.env) {
+  const hostFlag = args[0] === 'api' || (args[0] === 'auth' && args[1] === 'status')
+  return { args: hostFlag ? [...args, '--hostname', 'github.com'] : args, env: { ...env, GH_HOST: 'github.com' } }
+}
 
 /**
  * @param {{exec?: typeof run, onLog?: (s: string) => void, branch?: string}} [opts]
@@ -136,7 +150,8 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
   const gh = async (args, o = {}) => {
     ghBin ??= (await which('gh', process.env, { exts: ['.EXE', '.COM'] })) ?? null // never a .cmd/.bat shim
     if (!ghBin) return { code: -1, stdout: '', stderr: 'gh not found', error: Object.assign(new Error('gh not found'), { code: 'ENOENT' }) }
-    return exec(ghBin, args, { timeoutMs: 10 * 60_000, ...o })
+    const pinned = pinnedToGitHub(args)
+    return exec(ghBin, pinned.args, { timeoutMs: 10 * 60_000, env: pinned.env, ...o })
   }
   const ssh = (name, command, o) => gh(['codespace', 'ssh', '--codespace', name, '--', ...SSH_OPTIONS, command], o)
   /** The commit the branch points at now (a Codespace is created from the branch head). */
@@ -266,7 +281,7 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
         const cp = await ssh(name, 'sh -s', { timeoutMs: 5 * 60_000, input: await scannerCopyScript(path.join(SANDBOX_DIR, 'scanner')) })
         if (cp.code !== 0) throw new Error(`could not copy the scanner into the Codespace: ${cp.stderr.trim().split('\n').pop()}`)
         const r = await ssh(name, scanCommand({ url, ref }), { timeoutMs: 30 * 60_000, input: `${nonce}\n`, onStderr: s => onLog(s.trimEnd()) })
-        return { reportText: r.stdout, exitCode: r.code, timedOut: r.timedOut, session }
+        return { reportText: r.stdout, exitCode: r.code, timedOut: r.timedOut, truncated: r.truncated === true, session }
       } catch (e) {
         e.session = session
         throw e

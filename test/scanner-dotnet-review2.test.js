@@ -96,9 +96,13 @@ test('C3: imports built by pure property functions, SolutionDir, a shared MSBuil
 })
 
 test('C3: an import only MSBuild could work out is a coverage gap, never silence', async () => {
-  const r = await scan({ 'App.csproj': P(`<Import Project="$([System.DateTime]::Now.ToString('yyyy')).cfg" />`), 'x.cfg': EVIL })
+  // (x.cfg is not an MSBuild file by its first element here: one that is gets read on its own now, audit D-11.)
+  const r = await scan({ 'App.csproj': P(`<Import Project="$([System.DateTime]::Now.ToString('yyyy')).cfg" />`), 'x.cfg': `<!-- cfg --><Settings>${EVIL}</Settings>` })
   assert.equal(r.verdict, 'incomplete', ids(r.findings))
   assert.match(gaps(r), /could not (find or )?work out/)
+  const direct = await scan({ 'App.csproj': P(`<Import Project="$([System.DateTime]::Now.ToString('yyyy')).cfg" />`), 'x.cfg': EVIL })
+  assert.equal(direct.verdict, 'fail', ids(direct.findings))
+  assert.match(gaps(direct), /could not (find or )?work out/)
 })
 
 test('C3, L2: wildcard imports take any number of ** and every match', async () => {

@@ -33,6 +33,7 @@
 // scanner's stdin by printf, a shell builtin, so it is never any process's argument either. Tests
 // check that the buildspec is byte-for-byte the same whatever the values are.
 
+import { SCANNER_NODE } from './container.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir as osTmpdir } from 'node:os'
 import path from 'node:path'
@@ -93,7 +94,7 @@ export function buildBuildspec({ hasRef }) {
   if (/[$'!\n\r]/.test(CANARY_JS)) throw new Error('internal: the canary script must be safe inside single quotes')
   const scan = [
     'printf \'%s\\n\' "$GIT_BOUNCER_NONCE" |',
-    shellLine(['docker', ...sandboxRunArgs({ interactive: true }), 'node', SCANNER_ENTRY]),
+    shellLine(['docker', ...sandboxRunArgs({ interactive: true }), SCANNER_NODE, SCANNER_ENTRY]),
     '--url="$GIT_BOUNCER_URL"',
     ...(hasRef ? ['--ref="$GIT_BOUNCER_REF"'] : []),
     '--nonce-stdin',

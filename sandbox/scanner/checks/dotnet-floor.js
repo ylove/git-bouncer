@@ -14,16 +14,35 @@ import { openSync, readSync, closeSync } from 'node:fs'
 import path from 'node:path'
 import { foldPath } from '../paths.js'
 import { DOTNET_FLOOR_ID } from '../findings.js'
-import { isFileBasedApp, scriptUsesNuget, shebangApp } from './filebased.js'
+import { isFileBasedApp, notebookPackages, shebangApp, directiveApp, sniffHead } from './filebased.js'
 
 export { DOTNET_FLOOR_ID }
 
-// Folded base names that only .NET builds read.
+// Folded base names that only .NET builds and .NET editors read. omnisharp.json: OmniSharp loads plugin
+// DLLs and a Cake script host from the paths it names (1.1.0 audit, D-03). paket.*: Paket restores NuGet
+// packages for the projects beside it.
 const DOTNET_NAMES = new Set(['directory.build.props', 'directory.build.targets', 'directory.build.rsp', 'directory.packages.props',
-  'directory.solution.props', 'directory.solution.targets', 'msbuild.rsp', 'packages.config', 'global.json', 'nuget.config', 'dotnet-tools.json'])
+  'directory.solution.props', 'directory.solution.targets', 'msbuild.rsp', 'packages.config', 'global.json', 'nuget.config', 'dotnet-tools.json',
+  'omnisharp.json', 'paket.dependencies', 'paket.lock', 'paket.references', 'paket.local'])
 // Any project file (MSBuild builds any *.*proj), solutions, shared projects, and the per-project .user file
 // MSBuild imports (<project file>.user: "App.csproj.user", "App.build.user").
-const DOTNET_PATTERN = /\.[^./]*proj$|\.(sln|slnx|slnf|projitems)$|\.[^./]+\.user$/
+// 1.1.0 audit: MSBuild files under their other usual names (.props, .targets, .tasks: `dotnet build
+// build/ci.targets`, D-11); NuGet's per-project packages.<Project>.config (D-04); and every C#, F# and Cake
+// script and .NET notebook (.csx, .fsx, .fsscript, .cake, .dib), which an editor type-checks on open and
+// which restore NuGet packages through directives no scanner reads as their compilers do (D-02).
+const DOTNET_PATTERN = /\.[^./]*proj$|\.(sln|slnx|slnf|projitems|props|targets|tasks|csx|fsx|fsscript|cake|dib)$|\.[^./]+\.user$|^packages\..+\.config$/
+
+/** The first 64 bytes of a file, as Latin-1 without a UTF-8 byte-order mark ('' when it can't be read). */
+function head64(abs) {
+  let fd
+  try {
+    fd = openSync(abs, 'r')
+    const b = Buffer.alloc(64)
+    const got = readSync(fd, b, 0, 64, 0)
+    const t = b.subarray(0, got).toString('latin1')
+    return t.startsWith('ï»¿') ? t.slice(3) : t
+  } catch { return '' } finally { if (fd !== undefined) closeSync(fd) }
+}
 
 /**
  * Xcode's project.pbxproj ends in "proj" but is an OpenStep property list, which MSBuild can't load (it
@@ -31,38 +50,46 @@ const DOTNET_PATTERN = /\.[^./]*proj$|\.(sln|slnx|slnf|projitems)$|\.[^./]+\.use
  * line isn't a .NET build input. Anything else named *.pbxproj still counts.
  */
 export function isXcodeProjectFile(abs) {
-  let fd
-  try {
-    fd = openSync(abs, 'r')
-    const b = Buffer.alloc(64)
-    const got = readSync(fd, b, 0, 64, 0)
-    let t = b.subarray(0, got).toString('latin1')
-    if (t.startsWith('\u00EF\u00BB\u00BF')) t = t.slice(3)
-    return /^\s*\/\/ !\$\*UTF8\*\$!/.test(t)
-  } catch { return false } finally { if (fd !== undefined) closeSync(fd) }
+  return /^\s*\/\/ !\$\*UTF8\*\$!/.test(head64(abs))
 }
 
-/** Is this repo path a .NET build input? `abs` (optional) lets a *.pbxproj be told apart from Xcode's. */
+/**
+ * RStudio's <name>.Rproj also ends in "proj": it is a list of "Key: value" lines that starts with
+ * "Version:", which MSBuild can't load, and the R floor (build-floor.js) covers it. One that starts any
+ * other way (with "<", say) still counts as a .NET project.
+ */
+export function isRStudioProjectFile(abs) {
+  return /^\s*Version:/.test(head64(abs))
+}
+
+/** A *.*proj file that is another tool's and that MSBuild could not load. */
+export const isForeignProjectFile = (base, abs) => (base.endsWith('.pbxproj') && isXcodeProjectFile(abs)) || (base.endsWith('.rproj') && isRStudioProjectFile(abs))
+
+/** Is this repo path a .NET build input? `abs` (optional) lets a *.pbxproj or *.Rproj be told apart from MSBuild's. */
 export function isDotnetBuildInput(rel, abs) {
   const base = path.posix.basename(foldPath(String(rel).replace(/\\/g, '/')))
   if (DOTNET_NAMES.has(base)) return true
   if (!DOTNET_PATTERN.test(base)) return false
-  if (base.endsWith('.pbxproj') && abs && isXcodeProjectFile(abs)) return false
+  if (abs && isForeignProjectFile(base, abs)) return false
   return true
 }
 
 /**
  * A .NET build input found by reading the file's start: a C# file-based app (`#:` or `#!` directives at the
- * top: `dotnet run app.cs` builds it, and so does the C# extension for VS Code), or a C#/F# script that pulls
- * NuGet packages (`#r "nuget: ..."`). 1.1.0 release audit: a lone Program.cs with `#:package` had no other
- * trigger.
+ * top: `dotnet run app.cs` builds it, and so does the C# extension for VS Code), a Jupyter notebook that
+ * pulls NuGet packages (`#r "nuget: ..."`), a file of any name whose first element is <Project (MSBuild
+ * loads whatever is named on its command line), or one with `#:package`-style lines (`dotnet run --file`).
+ * 1.1.0 release audit: a lone Program.cs with `#:package` had no other trigger.
  */
 export function isDotnetSourceInput(rel, abs) {
   const ext = path.posix.extname(foldPath(String(rel)))
   if (ext === '.cs') return isFileBasedApp(abs)
-  if ((ext === '.csx' || ext === '.fsx') && scriptUsesNuget(abs)) return true
+  if (ext === '.ipynb') return notebookPackages(abs, ext).uses
+  const s = sniffHead(abs)
+  if (s.project) return true
   // Any other file the SDK would run as an app: it starts with "#!" and has a #: directive (round 3).
-  return shebangApp(abs) !== null
+  if (s.shebang) return shebangApp(abs) !== null
+  return s.directives && directiveApp(abs) !== null
 }
 
 /**

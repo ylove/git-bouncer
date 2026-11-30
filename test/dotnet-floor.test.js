@@ -56,12 +56,13 @@ for (const [name, body] of Object.entries(TRIGGERS)) {
   })
 }
 
-test('no floor for a repo with no .NET build input: Node, a stray .props/.targets, Xcode projects (React Native)', async () => {
+test('no floor for a repo with no .NET build input: Node, Xcode projects (React Native), an RStudio project', async () => {
   for (const files of [
     { 'package.json': '{"name":"x"}', 'index.js': 'module.exports = 1\n' },
-    { 'stray.props': '<Project />', 'build/x.targets': '<Project />', 'README.md': 'x' },
     { 'package.json': '{"name":"rn"}', 'ios/App.xcodeproj/project.pbxproj': XCODE, 'ios/Pods/Pods.xcodeproj/project.pbxproj': `\uFEFF${XCODE}` },
     { 'settings.user': 'x', 'json/global.json5': '{}' },
+    { 'analysis.Rproj': 'Version: 1.0\n\nRestoreWorkspace: Default\n', 'R/plot.R': 'plot(1)\n' },
+    { 'Packages/manifest.json': '{}', 'notes.ipynb': '{"cells":[{"cell_type":"code","source":["print(1)"]}]}' },
   ]) {
     assert.deepEqual(await floorOf(files), [], Object.keys(files).join(', '))
   }
@@ -78,7 +79,7 @@ test('no floor for a repo with no .NET build input: Node, a stray .props/.target
 
 test('isDotnetBuildInput and addDotnetFloor: names only, and `found` alone is enough', () => {
   for (const n of Object.keys(TRIGGERS)) assert.ok(isDotnetBuildInput(n), n)
-  for (const n of ['package.json', 'x.props', 'x.targets', 'settings.user', 'global.json5', 'proj', 'src/proj/index.js']) assert.ok(!isDotnetBuildInput(n), n)
+  for (const n of ['package.json', 'settings.user', 'global.json5', 'proj', 'src/proj/index.js', 'x.props.txt', 'packages.config.bak', 'notes.ipynb']) assert.ok(!isDotnetBuildInput(n), n)
   const f = new Findings()
   assert.equal(addDotnetFloor(f, ['README.md'], { found: true }), true)
   assert.equal(addDotnetFloor(f, ['App.csproj']), true)

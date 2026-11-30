@@ -10,7 +10,9 @@
 //    (spaces, quotes, empty strings, "--") and returns git's exit code.
 //  - --bouncer means the check runs. Once the first word after git is "clone", a --bouncer
 //    anywhere, even after "--" or "--end-of-options", sends the command to git-bouncer and git is
-//    never called. (git itself would read a --bouncer after "--" as a folder name and clone
+//    never called. With git's own options before "clone" (git -c name=value clone ... --bouncer) there
+//    is no faithful way to hand the line to git-bouncer, so it stops with an error instead: it never
+//    reaches git either. (git itself would read a --bouncer after "--" as a folder name and clone
 //    unchecked.) Every other argument goes along in order, so `--ref v1.2` works, and git-only
 //    options such as --depth are refused by git-bouncer with an error, never silently dropped.
 //  - A look-alike (an em dash before "bouncer", -bouncer, --Bouncer: smart punctuation and
@@ -40,6 +42,10 @@ const DOTNET_DASHES = `\\-${DASHES.map(cp => `\\u${hex(cp)}`).join('')}`
 
 const TYPO_MESSAGE = 'git-bouncer: an argument looks like --bouncer typed with a different dash (copy-paste often does this). Did you mean --bouncer? Nothing was run.'
 
+const PREFIX_MESSAGE = 'git-bouncer: "--bouncer" only works as "git clone <url> --bouncer", with no git options before "clone". Nothing was run.'
+// git's own options that take their value as the next word (git -c name=value clone ...).
+const GIT_VALUE_OPTIONS = ['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix', '--attr-source']
+
 const NO_SETUP = [
   'Without this, plain "git clone" runs unchecked. No setup needed for these:',
   '"git bouncer <url>" (git runs any git-<name> program on your PATH) and "bouncer clone <url>".',
@@ -58,12 +64,25 @@ const header = (title, lines) => [`git-bouncer shell integration for ${title} (p
 //  - The dash look-alikes are $'\xe2\x80\x94'-style byte strings, compared as plain strings, so
 //    the check works in any locale.
 const POSIX_FUNCTION = `function git {
-  case "\${1-}" in
+  local __gb_arg __gb_sub='' __gb_at=0 __gb_skip=0 __gb_pre=0 __gb_on=0 __gb_typo=0 __gb_s __gb_d __gb_more __gb_n=0
+  # Find the git command word, past git's own options (git -c name=value clone ..., git -C dir clone ...).
+  for __gb_arg in "$@"; do
+    __gb_at=$((__gb_at + 1))
+    if [ "$__gb_skip" = 1 ]; then __gb_skip=0; continue; fi
+    case $__gb_arg in
+      ${GIT_VALUE_OPTIONS.join('|')}) __gb_skip=1; __gb_pre=1 ;;
+      -*) __gb_pre=1 ;;
+      *) __gb_sub=$__gb_arg; break ;;
+    esac
+  done
+  case "$__gb_sub" in
     clone) ;;
     *) command git "$@"; return ;;
   esac
-  local __gb_arg __gb_on=0 __gb_typo=0 __gb_s __gb_d __gb_more __gb_n
   for __gb_arg in "$@"; do
+    # Only what comes after "clone" counts.
+    __gb_n=$((__gb_n + 1))
+    if [ "$__gb_n" -le "$__gb_at" ]; then continue; fi
     case $__gb_arg in
       --bouncer) __gb_on=1; continue ;;
     esac
@@ -84,6 +103,10 @@ const POSIX_FUNCTION = `function git {
       esac
     fi
   done
+  if [ "$__gb_pre" = 1 ] && { [ "$__gb_on" = 1 ] || [ "$__gb_typo" = 1 ]; }; then
+    printf '%s\\n' '${PREFIX_MESSAGE}' >&2
+    return 2
+  fi
   if [ "$__gb_on" = 1 ]; then
     # You asked for the check, so git is never called. Pass on everything after "clone" except
     # --bouncer, in order.
@@ -129,14 +152,36 @@ const FISH = `${header('fish', [
   'Turn it off: delete that line and open a new terminal (or run: functions --erase git).',
 ])}
 function git --description 'git, plus "git clone <url> --bouncer" for git-bouncer'
-    if test (count $argv) -eq 0; or test "$argv[1]" != clone
+    # Find the git command word, past git's own options (git -c name=value clone ..., git -C dir clone ...).
+    set -l sub ''
+    set -l at 0
+    set -l skip 0
+    set -l pre 0
+    for arg in $argv
+        set at (math $at + 1)
+        if test $skip -eq 1
+            set skip 0
+            continue
+        end
+        if contains -- $arg ${GIT_VALUE_OPTIONS.join(' ')}
+            set skip 1
+            set pre 1
+        else if string match -q -- '-*' $arg
+            set pre 1
+        else
+            set sub $arg
+            break
+        end
+    end
+    if test "$sub" != clone
         command git $argv
         return $status
     end
     set -l on 0
     set -l typo 0
     set -l rest
-    for arg in $argv[2..-1]
+    # Only what comes after "clone" counts.
+    for arg in $argv[(math $at + 1)..-1]
         if test "$arg" = --bouncer
             set on 1
             continue
@@ -146,6 +191,10 @@ function git --description 'git, plus "git clone <url> --bouncer" for git-bounce
             set typo 1
         end
         set -a rest $arg
+    end
+    if test $pre -eq 1; and begin; test $on -eq 1; or test $typo -eq 1; end
+        printf '%s\\n' '${PREFIX_MESSAGE}' >&2
+        return 2
     end
     if test $on -eq 1
         # You asked for the check, so git is never called.
@@ -201,13 +250,22 @@ function ConvertTo-BouncerClone {
   $dashed = '^[${DOTNET_DASHES}]+bouncer$'
   $clone = $null
   $flag = $false
+  $prefixed = $false
+  $valued = @(${GIT_VALUE_OPTIONS.map(o => `'${o}'`).join(', ')})
   foreach ($command in $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true)) {
     $words = $command.CommandElements
-    if ($words.Count -lt 2 -or (& $text $words[0]) -notin @('git', 'git.exe') -or (& $text $words[1]) -cne 'clone') { continue }
-    for ($i = 2; $i -lt $words.Count; $i++) {
+    if ($words.Count -lt 2 -or (& $text $words[0]) -notin @('git', 'git.exe')) { continue }
+    # Find the git command word, past git's own options (git -c name=value clone ..., git -C dir clone ...).
+    $k = 1
+    while ($k -lt $words.Count) {
+      $word = [string](& $text $words[$k])
+      if ($word -cin $valued) { $k += 2 } elseif ($word.StartsWith('-')) { $k += 1 } else { break }
+    }
+    if ($k -ge $words.Count -or (& $text $words[$k]) -cne 'clone') { continue }
+    for ($i = $k + 1; $i -lt $words.Count; $i++) {
       $value = & $text $words[$i]
-      if ($value -ceq '--bouncer') { $flag = $true; $clone = $command }
-      elseif ($value -match $dashed) { $clone = $command }
+      if ($value -ceq '--bouncer') { $flag = $true; $clone = $command; if ($k -ne 1) { $prefixed = $true } }
+      elseif ($value -match $dashed) { $clone = $command; if ($k -ne 1) { $prefixed = $true } }
     }
   }
   if ($null -eq $clone) { return $null }
@@ -217,6 +275,7 @@ function ConvertTo-BouncerClone {
     $clone.InvocationOperator -eq 'Unknown' -and $clone.Redirections.Count -eq 0 -and
     @($tokens | Where-Object { $_.Kind -in @('Semi', 'Ampersand') }).Count -eq 0
   if (-not $alone) { return $refuse -f 'git-bouncer: put "git clone <url> --bouncer" on a line by itself. Nothing was run.' }
+  if ($prefixed) { return $refuse -f '${PREFIX_MESSAGE}' }
   if (-not $flag) { return $refuse -f '${TYPO_MESSAGE}' }
   # Remove every --bouncer and the space before it, last one first so earlier offsets stay valid.
   $words = $clone.CommandElements
