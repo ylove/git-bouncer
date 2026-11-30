@@ -270,6 +270,9 @@ test('F9: packages osv-scanner left out, and "no packages" for a file that has s
   try {
     const a = await deps({ 'Cargo.lock': 'version = 3\n\n[[package]]\nname = "x"\nversion = "1.0.0"\n' }, { osvBin: dropped.bin })
     assert.ok(a.some(f => f.id === 'DEP-OSV-PARTIAL' && /not checked against known malware/.test(f.title)), ids(a))
+    // A workspace monorepo's own packages are "local" to osv-scanner: not a gap for an npm-family lockfile.
+    const ws = await deps({ 'package.json': '{"name":"app","workspaces":["packages/*"]}', 'packages/a/package.json': '{"name":"a","version":"1.0.0"}', 'package-lock.json': lock({}, { 'node_modules/a': { resolved: 'packages/a', link: true }, 'packages/a': { name: 'a', version: '1.0.0' } }) }, { osvBin: dropped.bin })
+    assert.ok(!has(ws, 'DEP-OSV-PARTIAL'), ids(ws))
     const b = await deps({ 'package-lock.json': lock({ a: '1.0.0' }, { 'node_modules/a': reg('a', '1.0.0') }) }, { osvBin: none.bin })
     assert.ok(b.some(f => f.id === 'DEP-OSV-PARTIAL' && /found no packages/.test(f.title)), ids(b))
     const c = await deps({ 'poetry.lock': '[[package]]\nname = "x"\nversion = "1"\n' }, { osvBin: none.bin })

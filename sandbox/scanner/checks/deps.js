@@ -759,6 +759,7 @@ function cvssBucket(score) {
 }
 
 const MAX_OSV_LOCKFILES = 100
+const NPM_FAMILY_LOCKS = new Set(['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock'])
 
 /**
  * Is this OSV advisory about malware, not an ordinary bug? The OpenSSF malicious-packages feed uses MAL-
@@ -824,7 +825,9 @@ async function osvChecks(root, lockfiles, findings, { osvBin, osvConfig, require
     // osv-scanner drops packages it has no exact version for (an unpinned requirement, a local path) and
     // says so only in its log. Those were not checked.
     const dropped = /Filtered (\d+) local\/unscannable package/.exec(r.stderr || '')
-    if (dropped && dropped[1] !== '0') filtered.push(`${l} (${dropped[1]})`)
+    // (Not for npm, yarn, pnpm and bun lockfiles: what it drops there are the repo's own workspace packages
+    // and URL or git entries, and the lockfile review above reports those itself.)
+    if (dropped && dropped[1] !== '0' && !NPM_FAMILY_LOCKS.has(foldPath(path.posix.basename(l)))) filtered.push(`${l} (${dropped[1]})`)
     // "No packages found" in this file. Not for a lockfile git-bouncer wrote itself (the .NET checks' NuGet
     // lockfile always lists packages): osv-scanner not reading it is a failure (1.1.0 release audit, L7).
     // And only believed when this scanner's own look at the file agrees that it lists nothing.
