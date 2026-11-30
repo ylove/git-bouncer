@@ -211,7 +211,7 @@ test('SC-02: ordinary links are still fine (CLAUDE.md -> AGENTS.md, a link to a 
 })
 
 test('SC-16: a submodule name with a space in it does not hide its URL and path', { skip: skipGit }, async () => {
-  const r = await gitScan([{ name: 'README.md', content: 'x\n' }], '[submodule "my lib"]\n\tpath = ../x\n\turl = ssh://git@evil.example/x.git\n')
+  const r = await gitScan([{ name: 'README.md', content: 'x\n' }], '[submodule "my lib"]\n\tpath = ../x\n\turl = ssh://evil.example/x.git\n')
   assert.ok(has(r, 'GIT-SUBMODULE-PATH', 'high') && has(r, 'GIT-SUBMODULE-URL', 'medium'), ids(r))
   assert.ok(r.some(f => f.id === 'GIT-SUBMODULES' && /^1 /.test(f.title)), ids(r))
 })

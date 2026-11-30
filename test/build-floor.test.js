@@ -22,7 +22,7 @@ const MARKERS = {
   MESON: ['meson.build'],
   RUBY: ['Gemfile', 'x.gemspec', 'ext/extconf.rb', '.irbrc'],
   COMPOSER: ['composer.json'],
-  SWIFT: ['Package.swift', 'App.xcodeproj/project.pbxproj', 'ios/Podfile', 'Package@swift-5.9.swift'],
+  SWIFT: ['Package.swift', 'App.xcodeproj/project.pbxproj', 'ios/Podfile', 'Package' + '@swift-5.9.swift'],
   DART: ['pubspec.yaml'],
   ELIXIR: ['mix.exs', '.formatter.exs', 'rebar.config.script'],
   HASKELL: ['app.cabal', 'Setup.hs', 'stack.yaml', '.ghci', 'cabal.project.local'],

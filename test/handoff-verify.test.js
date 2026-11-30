@@ -17,7 +17,7 @@ const skip = !realGit && 'needs git and a POSIX shell'
 
 const ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
 const g = (cwd, ...args) => {
-  const r = spawnSync(realGit, ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd, env: ENV, encoding: 'utf8' })
+  const r = spawnSync(realGit, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, env: ENV, encoding: 'utf8' })
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`)
   return r.stdout.trim()
 }

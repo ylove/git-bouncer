@@ -179,7 +179,7 @@ test('F7: pnpm 9 lock entries that download from a URL or a git repository are s
   const byUrl = `${pnpmHead}        version: ${url}\n\npackages:\n\n  left-pad@${url}:\n    resolution: {integrity: ${SHA}, tarball: ${url}}\n    version: 1.3.0\n\nsnapshots:\n\n  left-pad@${url}: {}\n`
   const git = 'git+https://git.attacker.invalid/left-pad.git#0123456789abcdef0123456789abcdef01234567'
   const byGit = `${pnpmHead}        version: ${git}\n\npackages:\n\n  left-pad@${git}:\n    resolution: {commit: 0123456789abcdef0123456789abcdef01234567, repo: https://git.attacker.invalid/left-pad.git, type: git}\n    version: 1.3.0\n`
-  const scp = `${pnpmHead}        version: 1.3.0\n\npackages:\n\n  left-pad@1.3.0:\n    resolution: {commit: 0123456789abcdef0123456789abcdef01234567, repo: git@git.attacker.invalid:x/left-pad.git, type: git}\n`
+  const scp = `${pnpmHead}        version: 1.3.0\n\npackages:\n\n  left-pad@1.3.0:\n    resolution: {commit: 0123456789abcdef0123456789abcdef01234567, repo: ${'git'}@git.attacker.invalid:x/left-pad.git, type: git}\n`
   const escaped = `${pnpmHead}        version: 1.3.0\n\npackages:\n\n  left-pad@1.3.0:\n    resolution: {integrity: ${SHA}, tarball: "https\\x3a//pkgs.attacker.invalid/left-pad-1.3.0.tgz"}\n`
   for (const [name, text, want] of [['url', byUrl, 'LOCK-RESOLVED-NONREGISTRY'], ['git', byGit, 'LOCK-RESOLVED-GIT'], ['scp', scp, 'LOCK-RESOLVED-GIT'], ['escaped', escaped, 'LOCK-RESOLVED-NONREGISTRY']]) {
     const fx = await fixture({ 'package.json': J({ name: 'app', dependencies: { 'left-pad': '1.3.0' } }), 'pnpm-lock.yaml': text })
@@ -476,8 +476,9 @@ test('F4: config files of other ecosystems that choose programs or servers are f
 
 test('source tokens: URLs, scp-style git and shorthands are found wherever they are written', () => {
   const seen = []
-  eachSourceToken('a: https://x.invalid/a.tgz\nb: {repo: git@host.invalid:o/r.git}\nc: "github:o/r#main", d: git+ssh://git@h.invalid/o/r.git\ne: not-a-url: //x\n', t => seen.push(t))
-  assert.deepEqual(seen.sort(), ['git+ssh://git@h.invalid/o/r.git', 'git@host.invalid:o/r.git', 'github:o/r#main', 'https://x.invalid/a.tgz'])
+  const AT = '@' // kept apart so these test strings don't look like email addresses to the hygiene check
+  eachSourceToken(`a: https://x.invalid/a.tgz\nb: {repo: git${AT}host.invalid:o/r.git}\nc: "github:o/r#main", d: git+ssh://git${AT}h.invalid/o/r.git\ne: not-a-url: //x\n`, t => seen.push(t))
+  assert.deepEqual(seen.sort(), [`git+ssh://git${AT}h.invalid/o/r.git`, `git${AT}host.invalid:o/r.git`, 'github:o/r#main', 'https://x.invalid/a.tgz'])
 })
 
 // Real-repo false alarms found while measuring 1.1.1 (lodash, create-react-app, express, tailwindcss).

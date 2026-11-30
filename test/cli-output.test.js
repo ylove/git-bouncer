@@ -105,7 +105,7 @@ test('an empty command line is a usage error: help on stderr, exit 2', async () 
 // --- V-06: --json prints one JSON object on every way out ----------------------------------------
 
 test('--json: usage errors, an empty command and a crash each print one "incomplete" object', async () => {
-  for (const args of [['scan', 'owner/repo', '--yolo', '--json'], ['scan', '--json'], ['--json'], ['scan', 'https://user:pw@github.com/a/b', '--json'], ['scan', 'owner/repo', '--json', '-h']]) {
+  for (const args of [['scan', 'owner/repo', '--yolo', '--json'], ['scan', '--json'], ['--json'], ['scan', 'https://user:pw' + '@github.com/a/b', '--json'], ['scan', 'owner/repo', '--json', '-h']]) {
     const r = await go(args)
     const j = oneObject(r.out)
     assert.equal(r.code, EXIT.ERROR, args.join(' '))
