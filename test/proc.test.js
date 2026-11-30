@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { run, trustedPathDirs, which } from '../src/proc.js'
+import { killWindowsTree, run, safeSystemRoot, trustedPathDirs, which } from '../src/proc.js'
 
 const procModule = pathToFileURL(path.join(import.meta.dirname, '..', 'src', 'proc.js')).href
 
@@ -137,4 +137,39 @@ test('run(): once the output cap is hit nothing more is kept, so the result is a
   assert.equal(r.code, 0)
   assert.equal(r.truncated, true)
   assert.equal(r.stdout, 'A'.repeat(10))
+})
+
+// From ChiefGyk3D's pull request #41.
+test('killWindowsTree starts taskkill by absolute System32 path with an args array, and falls back to child.kill', () => {
+  const calls = []
+  const handlers = {}
+  const stub = (file, args, options) => { calls.push({ file, args, options }); return { on: (ev, fn) => { handlers[ev] = fn } } }
+  const killed = []
+  const child = { pid: 4242, kill: sig => killed.push(sig) }
+  killWindowsTree(child, { spawnFn: stub, env: { SystemRoot: 'D:\\WinRoot' } })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].file, 'D:\\WinRoot\\System32\\taskkill.exe')
+  assert.deepEqual(calls[0].args, ['/T', '/F', '/PID', '4242'])
+  assert.equal(calls[0].options.cwd, 'D:\\WinRoot\\System32')
+  assert.equal(calls[0].options.shell, false)
+  handlers.error(new Error('boom'))
+  assert.deepEqual(killed, ['SIGKILL'])
+  calls.length = 0
+  killWindowsTree(child, { spawnFn: stub, env: {} })
+  assert.equal(calls[0].file, 'C:\\Windows\\System32\\taskkill.exe')
+  killed.length = 0
+  killWindowsTree(child, { spawnFn: () => { throw new Error('x') }, env: {} })
+  assert.deepEqual(killed, ['SIGKILL'])
+})
+
+test('killWindowsTree ignores a hostile SystemRoot and uses C:\\Windows', () => {
+  for (const bad of ['Windows', '.\\evil', '..\\evil', 'C:evil', '\\\\server\\share\\Windows', '//server/share', 'C:\\Windows\\..\\evil', 'C:\\..\\evil', 'C:\\.\\x', 'C:/Windows', '', '   ', 'C:\\Win|dows']) {
+    assert.equal(safeSystemRoot(bad), 'C:\\Windows', `SystemRoot ${JSON.stringify(bad)}`)
+    const calls = []
+    killWindowsTree({ pid: 1, kill() {} }, { spawnFn: (file, args, o) => { calls.push({ file, cwd: o.cwd }); return { on() {} } }, env: { SystemRoot: bad } })
+    assert.equal(calls[0].file, 'C:\\Windows\\System32\\taskkill.exe', `SystemRoot ${JSON.stringify(bad)}`)
+    assert.equal(calls[0].cwd, 'C:\\Windows\\System32')
+  }
+  assert.equal(safeSystemRoot(undefined), 'C:\\Windows')
+  assert.equal(safeSystemRoot('D:\\WinRoot'), 'D:\\WinRoot')
 })

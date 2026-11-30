@@ -23,13 +23,36 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   })
 }
 
+/**
+ * SystemRoot comes from the environment, which whoever started git-bouncer can shape. Only a plain
+ * drive-letter folder (C:\\Windows) is accepted: absolute, no `..`, no network or relative form.
+ * Anything else falls back to the default. (From ChiefGyk3D's pull request #41.)
+ */
+export function safeSystemRoot(value) {
+  const fallback = 'C:\\Windows'
+  if (typeof value !== 'string') return fallback
+  if (!/^[A-Za-z]:\\[^\\/:*?"<>|]+(?:\\[^\\/:*?"<>|]+)*\\?$/.test(value)) return fallback
+  if (!path.win32.isAbsolute(value) || value.split('\\').some(seg => seg === '..' || seg === '.')) return fallback
+  return value
+}
+
+/**
+ * Windows: kill the child's whole tree with the system's own taskkill, started by absolute path and from
+ * the System32 folder, so a taskkill.exe planted in the current folder (which can be the scanned repo) or
+ * on PATH is never run. spawn and env can be replaced for the test.
+ */
+export function killWindowsTree(child, { spawnFn = spawn, env = process.env } = {}) {
+  const system32 = path.win32.join(safeSystemRoot(env.SystemRoot), 'System32')
+  const fallback = () => { try { child.kill('SIGKILL') } catch { /* already gone */ } }
+  try {
+    spawnFn(path.win32.join(system32, 'taskkill.exe'), ['/T', '/F', '/PID', String(child.pid)], { cwd: system32, shell: false, windowsHide: true, stdio: 'ignore' })
+      .on('error', fallback)
+  } catch { fallback() }
+}
+
 /** Stop a child and everything it started. */
 function killTree(child, grouped) {
-  if (WIN && child.pid) {
-    // taskkill by full path: PATH is never consulted for a program that kills processes.
-    const taskkill = path.join(process.env.SystemRoot || process.env.windir || 'C:\\Windows', 'System32', 'taskkill.exe')
-    try { spawn(taskkill, ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {}) } catch { /* fall through */ }
-  }
+  if (WIN && child.pid) { killWindowsTree(child); return }
   if (grouped) { try { process.kill(-child.pid, 'SIGKILL'); return } catch { /* fall through */ } }
   try { child.kill('SIGKILL') } catch { /* already gone */ }
 }
