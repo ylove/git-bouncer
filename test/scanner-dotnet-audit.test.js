@@ -269,6 +269,13 @@ test('D-04: packages.<Project>.config, .dib and .ipynb notebooks, Cake scripts a
   // Paket always carries a gap; a Cake addin from another feed does too.
   assert.match((await scan(cases['paket.dependencies'])).gaps, /Paket resolves packages/)
   assert.match((await scan({ 'build.cake': '#addin nuget:https://feed.example.invalid/v3/index.json?package=Some.Addin&version=1.0.0\n' })).gaps, /adds a package source/)
+  // A notebook larger than git-bouncer reads: a .NET input (with a gap) when "nuget" is anywhere in it, not otherwise.
+  const pad = JSON.stringify('x'.repeat(4.2 * 1024 * 1024))
+  const bigNet = await scan({ 'big.ipynb': `{"cells":[{"cell_type":"code","outputs":[${pad}],"source":["#r \\"nuget: ${IOC}, 1.0.0\\""]}]}` }, {}, { content: false })
+  assert.ok(bigNet.floor, ids(bigNet.findings))
+  assert.match(bigNet.gaps, /larger than git-bouncer reads/)
+  const bigPy = await scan({ 'big.ipynb': `{"cells":[{"cell_type":"code","outputs":[${pad}],"source":["print(1)"]}]}` }, {}, { content: false })
+  assert.ok(!bigPy.floor && !bigPy.found, ids(bigPy.findings))
   // A Python notebook is not a .NET input.
   const py = await scan({ 'nb.ipynb': JSON.stringify({ cells: [{ cell_type: 'code', source: ['import os\n', '# r "x"\n'] }] }) })
   assert.ok(!py.floor && !py.found, ids(py.findings))

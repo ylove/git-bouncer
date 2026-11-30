@@ -410,7 +410,28 @@ export function notebookPackages(abs, ext) {
     texts = parsed ? [cells.join('\n')] : texts.map(t => t.split('\\"').join('"').split('\\n').join('\n'))
   }
   const r = scriptPackagesOfText(texts)
-  return { ...r, uses: r.uses || (capped && ext !== '.ipynb'), capped }
+  // A notebook larger than is read: most are Python with large outputs, so it counts as a .NET one only if
+  // the word "nuget" is anywhere in the rest of it (one pass over the file).
+  const more = capped && (ext !== '.ipynb' || mentions(abs, 'nuget'))
+  return { ...r, uses: r.uses || more, capped: capped && (ext !== '.ipynb' || more) }
+}
+
+/** Does the file contain `word` (ASCII, any case) anywhere? Read in chunks; never throws. */
+function mentions(abs, word) {
+  let fd
+  try {
+    fd = openSync(abs, 'r')
+    const chunk = Buffer.alloc(1024 * 1024)
+    let carry = ''
+    for (let pos = 0; ;) {
+      const got = readSync(fd, chunk, 0, chunk.length, pos)
+      if (got <= 0) return false
+      const t = carry + chunk.toString('latin1', 0, got).toLowerCase()
+      if (t.includes(word)) return true
+      carry = t.slice(-(word.length - 1))
+      pos += got
+    }
+  } catch { return true } finally { if (fd !== undefined) closeSync(fd) }
 }
 
 /** Does a .csx/.fsx script pull NuGet packages? Past the read limit: yes (fail closed). */
