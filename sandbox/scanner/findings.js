@@ -39,6 +39,8 @@ export const COVERAGE_GAPS = new Set(['SCAN-TRUNCATED', 'SCAN-INCOMPLETE', 'DEP-
   'ID-IOC-UNAVAILABLE', 'GIT-SYMLINK-UNRESOLVED', 'SCAN-LARGE-CODE-FILE', 'GIT-LISTING-INCOMPLETE', 'DEP-NESTED-PROJECT',
   'SNYK-UNAVAILABLE', 'AUTORUN-SCAN-INCOMPLETE', 'SCAN-UNREADABLE', 'DEP-SCRIPTS-UNCHECKED',
   'DEP-NUGET-UNRESOLVED', 'DEP-NUGET-MISSING', 'DEP-NUGET-INCOMPLETE',
+  // A package.json npm can't read (but bun can), or a manifest only pnpm reads (package.yaml, package.json5).
+  'DEP-MANIFEST-UNREADABLE',
   // Not a check that stopped early: git-bouncer never calls a .NET build safe (checks/dotnet-floor.js).
   'DOTNET-BUILD-UNVERIFIED'])
 
