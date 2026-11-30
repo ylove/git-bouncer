@@ -1,18 +1,32 @@
 // `bouncer doctor`: what can git-bouncer use on this machine?
 
-import { createContainerRuntime } from '../runtimes/container.js'
+import { createContainerRuntime, IMAGE_MAX_AGE_DAYS } from '../runtimes/container.js'
 import { createCodespaceRuntime } from '../runtimes/codespace.js'
 import { has } from '../proc.js'
 import { snykReady } from '../snyk.js'
 import { EXIT } from '../verdict.js'
 
-export async function doctor({ out, codespace = () => createCodespaceRuntime() }) {
+/** One line about the sandbox image an engine holds for this version: its tag, ID, and when it was built. */
+export function describeImage(info) {
+  if (!info?.id) return `sandbox image ${info?.tag ?? ''}: not built yet (built on the first check, about a minute)`.replace(' :', ':')
+  const id = info.id.replace(/^sha256:/, '').slice(0, 12)
+  const built = info.created === null ? 'build date unknown'
+    : `built ${new Date(info.created).toISOString().slice(0, 10)}, ${info.ageDays === 0 ? 'today' : `${info.ageDays} day${info.ageDays === 1 ? '' : 's'} ago`}`
+  return `sandbox image ${info.tag}: ID ${id}, ${built}${info.stale ? `; older than ${IMAGE_MAX_AGE_DAYS} days, so the next check builds it again` : ''}`
+}
+
+export async function doctor({ out, codespace = () => createCodespaceRuntime(), version, container = engine => createContainerRuntime(engine), has: hasTool = has, snykReady: snykSignedIn = snykReady }) {
   out.line(out.c.bold('Sandbox runtimes'))
   let any = false
   for (const engine of ['docker', 'podman']) {
-    const a = await createContainerRuntime(engine).available()
+    const rt = container(engine)
+    const a = await rt.available()
     any ||= a.ok
     out.line(`  ${a.ok ? out.c.green('✔') : out.c.dim('·')} ${engine.padEnd(9)} ${a.ok ? `ready (engine ${a.version})` : a.reason}`)
+    if (a.ok && version && rt.imageInfo) {
+      const info = await rt.imageInfo(version).catch(() => null)
+      if (info) out.line(`    ${out.c.dim(describeImage(info))}`)
+    }
   }
   // A GitHub Codespace is the fallback when there's no local engine: offered only with a yes, because it
   // uses your account's Codespaces allowance.
@@ -21,9 +35,9 @@ export async function doctor({ out, codespace = () => createCodespaceRuntime() }
   out.line(`  ${cs.ok ? out.c.green('✔') : out.c.dim('·')} ${'codespace'.padEnd(9)} ${cs.ok ? 'ready (a fallback: asked for first, uses your Codespaces allowance)' : cs.reason}`)
   out.line()
   out.line(out.c.bold('Optional extras'))
-  out.line(`  ${await has('gh') ? out.c.green('✔') : out.c.dim('·')} gh        ${await has('gh') ? 'installed (GitHub API look-ups use your login)' : 'not installed (ID check uses the anonymous GitHub API)'}`)
-  const snyk = await has('snyk')
-  out.line(`  ${snyk && await snykReady() ? out.c.green('✔') : out.c.dim('·')} snyk      ${snyk ? (await snykReady() ? 'signed in (offered after the pat-down)' : 'installed but not signed in') : 'not installed (optional)'}`)
+  out.line(`  ${await hasTool('gh') ? out.c.green('✔') : out.c.dim('·')} gh        ${await hasTool('gh') ? 'installed (GitHub API look-ups use your login)' : 'not installed (ID check uses the anonymous GitHub API)'}`)
+  const snyk = await hasTool('snyk')
+  out.line(`  ${snyk && await snykSignedIn() ? out.c.green('✔') : out.c.dim('·')} snyk      ${snyk ? (await snykSignedIn() ? 'signed in (offered after the pat-down)' : 'installed but not signed in') : 'not installed (optional)'}`)
   out.line()
   out.line(any ? 'Ready. Try: bouncer scan https://github.com/octocat/Hello-World'
     : cs.ok ? 'No local engine: git-bouncer will offer a throwaway Codespace (try: bouncer scan https://github.com/octocat/Hello-World). Podman or Docker keeps it all on this machine.'
