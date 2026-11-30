@@ -34,7 +34,7 @@ export const isGap = id => COVERAGE_GAPS.has(id) || isFloor(id)
 
 // Findings that mean "a check didn't run to the end". The host makes the result INCOMPLETE when any of
 // these is present (src/commands/check.js imports this list), so the report caps below never drop one.
-export const COVERAGE_GAPS = new Set(['SCAN-TRUNCATED', 'SCAN-INCOMPLETE', 'DEP-OSV-UNAVAILABLE', 'DEP-OSV-PARTIAL',
+export const COVERAGE_GAPS = new Set(['SCAN-TRUNCATED', 'SCAN-INCOMPLETE', 'SCAN-LARGE-FILES', 'DEP-OSV-UNAVAILABLE', 'DEP-OSV-PARTIAL',
   'DEP-INSTALL-FAILED', 'DEP-INSTALL-SKIPPED', 'LOCK-OUT-OF-SYNC', 'LOCK-UNPARSABLE', 'DEP-SIGNATURES-UNCHECKED', 'ID-API-UNAVAILABLE',
   'ID-IOC-UNAVAILABLE', 'GIT-SYMLINK-UNRESOLVED', 'SCAN-LARGE-CODE-FILE', 'GIT-LISTING-INCOMPLETE', 'DEP-NESTED-PROJECT',
   'SNYK-UNAVAILABLE', 'AUTORUN-SCAN-INCOMPLETE', 'SCAN-UNREADABLE', 'DEP-SCRIPTS-UNCHECKED',

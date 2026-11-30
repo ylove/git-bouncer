@@ -77,7 +77,7 @@ test('a real woff2 header and a Git LFS pointer are fine', async () => {
   realish.writeUInt32BE(realish.length, 8) // the header's total-length field must match the file size
   const r = await scan({
     'fonts/a.woff2': realish,
-    'fonts/b.woff2': 'version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 123\n',
+    'fonts/b.woff2': `version https://git-lfs.github.com/spec/v1\noid sha256:${'ab'.repeat(32)}\nsize 123\n`,
   })
   assert.ok(!r.some(f => f.id.startsWith('FILETYPE')), ids(r))
 })

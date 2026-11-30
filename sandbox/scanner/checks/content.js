@@ -23,9 +23,9 @@ import { decodeXml, decodeMsbuild, sniffEncoding } from '../xml.js'
 import { addDotnetFloor } from './dotnet-floor.js'
 import { addBuildFloors } from './build-floor.js'
 
-const MAX_FILE_BYTES = 2 * 1024 * 1024
-// Code and build config are read further: PolinRider-style padding pushes a payload past whatever limit
-// the scanner has, and these are the files where that matters. Anything still cut off is reported.
+// Every file is read up to this size: padding a file past a scanner's limit is a known way to hide a payload
+// at its end. A larger file is a coverage gap whatever its type (1.1.0 audit: data files used to be read
+// to 2 MiB and the rest only noted).
 export const MAX_CODE_FILE_BYTES = 16 * 1024 * 1024
 const MAX_TOTAL_BYTES = 400 * 1024 * 1024
 const MAX_FILES = 60000 // distinct, non-empty files
@@ -35,7 +35,13 @@ const MAX_ENTRIES = 400000 // directory entries we're willing to list at all
 const EXEC_EXT = new Set(['js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx', 'vue', 'svelte', 'astro',
   'py', 'pyw', 'rb', 'php', 'pl', 'sh', 'bash', 'zsh', 'fish', 'ps1', 'psm1', 'bat', 'cmd', 'cs', 'vb', 'fs',
   'csproj', 'vbproj', 'fsproj', 'props', 'targets', 'proj', 'java', 'kt', 'kts', 'groovy', 'gradle', 'go', 'rs',
-  'lua', 'mk', 'cmake', 'swift', 'dart', 'scala', 'r', 'jl', 'ex', 'exs'])
+  'lua', 'mk', 'cmake', 'swift', 'dart', 'scala', 'r', 'jl', 'ex', 'exs',
+  // More languages people compile or run (1.1.0 audit: Trojan Source was first shown in C and C++, and a
+  // hidden character in any of these was only "low").
+  'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'hxx', 'm', 'mm', 'sol', 'vy', 'zig', 'hs', 'nim', 'ml', 'mli', 'clj', 'cljs', 'cljc',
+  'erl', 'hrl', 'coffee', 'pm', 'tcl', 'awk', 'vbs', 'wsf', 'hta', 'jse', 'csx', 'fsx', 'fsi', 'gemspec', 'podspec', 'nix', 'tf',
+  'hcl', 'sbt', 'cr', 'd', 'pas', 'asm', 'ksh', 'csh', 'command', 'applescript', 'nu', 'el', 'lisp', 'scm', 'rkt', 'elm', 'bzl',
+  'star', 'gd', 'move', 'cairo', 'rego', 'phtml', 'erb', 'jsp', 'cshtml', 'razor', 'psd1', 'cgi'])
 const EXEC_NAMES = new Set(['makefile', 'gnumakefile', 'rakefile', 'gemfile', 'cmakelists.txt', 'dockerfile', 'vagrantfile', 'justfile', 'build', 'build.bazel', 'workspace'])
 // Data and markup: shown to people, parsed by programs, but not executed by themselves.
 const DATA_EXT = new Set(['json', 'jsonc', 'json5', 'toml', 'yml', 'yaml', 'html', 'htm', 'xml', 'md', 'mdx', 'txt', 'po', 'properties', 'csv', 'svg', 'ini', 'cfg', 'conf'])
@@ -71,12 +77,70 @@ const FONT_EXT = new Set(['woff', 'woff2', 'ttf', 'otf', 'eot', 'llf'])
 
 const startsWith = (buf, sig, at = 0) => sig.every((b, i) => buf[at + i] === b)
 
+/**
+ * A file that starts with "#!" is a script whatever it is called (bin/setup, scripts/bootstrap). Returns the
+ * extension whose rules fit its interpreter ('js', 'py', ...; 'sh' for anything else), or null.
+ */
+export function shebangLanguage(buf) {
+  if (buf.length < 3 || buf[0] !== 0x23 || buf[1] !== 0x21) return null
+  const nl = buf.indexOf(10)
+  const line = buf.toString('latin1', 2, Math.min(nl === -1 ? buf.length : nl, 256))
+  if (/\b(node|nodejs|deno|bun|tsx|ts-node)\b/.test(line)) return 'js'
+  if (/\bpython[0-9.]*\b/.test(line)) return 'py'
+  if (/\bruby\b/.test(line)) return 'rb'
+  if (/\bperl\b/.test(line)) return 'pl'
+  if (/\bphp\b/.test(line)) return 'php'
+  if (/\b(pwsh|powershell)\b/.test(line)) return 'ps1'
+  return 'sh'
+}
+
+/** Length of the longest run of printable ASCII (and tab, CR, LF) bytes in a buffer. One pass. */
+function longestAsciiRun(buf) {
+  let best = 0
+  let run = 0
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i]
+    if ((b >= 0x20 && b < 0x7f) || b === 9 || b === 10 || b === 13) { if (++run > best) best = run } else run = 0
+  }
+  return best
+}
+
+/** The printable-ASCII runs of at least `min` bytes in a buffer, joined by line breaks (like `strings`). */
+function asciiStrings(buf, min = 24, maxOut = 4 * 1024 * 1024) {
+  const out = []
+  let total = 0
+  let start = -1
+  for (let i = 0; i <= buf.length && total < maxOut; i++) {
+    const b = i < buf.length ? buf[i] : 0
+    if ((b >= 0x20 && b < 0x7f) || b === 9) { if (start === -1) start = i; continue }
+    if (start !== -1 && i - start >= min) { out.push(buf.toString('latin1', start, i)); total += i - start }
+    start = -1
+  }
+  return out.join('\n')
+}
+
+const TAG_LEAD = Buffer.from([0xf3, 0xa0])
+/** A run of 8 or more Unicode tag characters (UTF-8 bytes F3 A0 80..81 xx): hidden text, never a flag emoji. */
+function hasTagRun(buf, min = 8) {
+  let at = buf.indexOf(TAG_LEAD)
+  while (at !== -1) {
+    let n = 0
+    let i = at
+    while (i + 3 < buf.length && buf[i] === 0xf3 && buf[i + 1] === 0xa0 && (buf[i + 2] === 0x80 || buf[i + 2] === 0x81) && (buf[i + 3] & 0xc0) === 0x80) { n++; i += 4 }
+    if (n >= min) return true
+    at = buf.indexOf(TAG_LEAD, Math.max(i, at + 1))
+  }
+  return false
+}
+
 /** A real font, judged by its header, not just its first four bytes (which anyone can copy). */
 function isRealFont(buf, ext, size) {
   if (ext === 'llf') return false // not a real font format; PolinRider used it as a disguise
   if (ext === 'eot') return buf.length > 36 && buf[34] === 0x4c && buf[35] === 0x50 && buf.readUInt32LE(0) === size // "LP" magic + EOTSize
   if (!(magicOf(ext) || []).some(sig => startsWith(buf, sig))) return false
-  if (ext === 'woff' || ext === 'woff2') return buf.length >= 12 && buf.readUInt32BE(8) === size // header's total-length field
+  // The header's total-length field, and a body that is compressed data: WOFF tables are zlib or Brotli
+  // streams, so a long stretch of plain text after a valid header is a script wearing one (1.1.0 audit).
+  if (ext === 'woff' || ext === 'woff2') return buf.length >= 12 && buf.readUInt32BE(8) === size && longestAsciiRun(buf) < 256
   // TrueType/OpenType: a sane table count, and room for the table directory.
   if (buf.length < 12) return false
   const tables = buf.readUInt16BE(4)
@@ -102,7 +166,10 @@ function executableKind(buf, ext) {
   return null
 }
 
-const isLfsPointer = text => text.startsWith('version https://git-lfs.github.com/spec/v1')
+// A real Git LFS pointer: a few short "key value" lines and nothing else. A file that merely starts with
+// the version line (and then carries anything at all) is not one, and is checked like any other file.
+const LFS_POINTER = /^version https:\/\/git-lfs\.github\.com\/spec\/v1\r?\n(?:ext-[0-9]-[^\n ]{1,100} sha256:[0-9a-f]{64}\r?\n){0,10}oid sha256:[0-9a-f]{64}\r?\nsize [0-9]{1,20}\r?\n?$/
+const isLfsPointer = (buf, size = buf.length) => size <= 1024 && LFS_POINTER.test(buf.toString('latin1', 0, 1024))
 
 /**
  * Decode bytes as text the way the tools that read most files do (1.0.1's reading): a UTF-8/16/32 byte-order
@@ -202,9 +269,11 @@ const CHAIN_RPC = /(eth_get(?:Transaction(?:ByHash|Receipt)|BlockByNumber)|eth_c
 const CHAIN_EXEC = /\b(eval|new\s+Function|Function\s*\(|vm\.run\w*|child_[p]rocess|exec[S]ync|spawn\s*\(\s*['"`]node)/
 const DETACHED_NODE_REPL = /spawn\s*\(\s*['"`](process\.execPath|node)['"`]?\s*,\s*\[\s*['"`]-i['"`]/
 
+// Flag lists are read at most 20 flags deep, and a longer list counts as a match: an unbounded
+// "(-flag )*" made these quadratic on a file of "powershell -powershell -powershell ..." (1.1.0 audit).
 // Download, decode, or pipe-to-shell inside a command string (install scripts, tasks, hooks).
 // Plain "node -e" or "bash -c" isn't enough: lots of legitimate install scripts use them locally.
-export const DOWNLOAD_EXEC = /(\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod|Invoke-Expression|iex|certutil|bitsadmin|mshta|nc|ncat)\b|https?:\/\/|powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b|base64\s+(-d|--decode)|\batob\s*\(|\|\s*(ba|z|da)?sh\b)/i
+export const DOWNLOAD_EXEC = /(\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod|Invoke-Expression|iex|certutil|bitsadmin|mshta|nc|ncat)\b|https?:\/\/|powershell(\.exe)?\s+(?:(?:-\w+\s+){0,20}-(e|enc|encodedcommand)\b|(?:-\w+\s+){21})|base64\s+(-d|--decode)|\batob\s*\(|\|\s*(ba|z|da)?sh\b)/i
 
 /**
  * A URL to a program or archive: http(s)://...something.exe (or .dll .ps1 .zip .msi .bat .cmd). Token by
@@ -215,10 +284,10 @@ export const DOWNLOAD_EXEC = /(\b(curl|wget|iwr|Invoke-WebRequest|Invoke-RestMet
 // dotnet.js (their PowerShell-script check adds a few PowerShell-only words), so the two can't drift apart.
 // Includes the one-step fetch-and-run tools (npx -y, dotnet dnx, pip install, node -e with a URL), PowerShell's
 // irm/iex and WebClient + Assembly.Load (1.1.0 review round 2, H6).
-export const FETCH_RUN = /(\bDownload(File|String|Data)\b|\bInvoke-(WebRequest|RestMethod|Expression)\b|\b(iwr|irm|iex)\b|\bcurl\b|\bwget\b|\bWebClient\b|Start-BitsTransfer|Reflection\.Assembly\]?\s*::\s*Load|\bAssembly\]?\s*::\s*Load(From|File)?\b|\bnpx(\.cmd)?\s+(?:-\S+\s+)*(-y|--yes)\b|\bdotnet(\.exe)?["']?\s+(dnx|tool\s+exec)\b|\bpip3?(\.exe)?\s+install\b|-m\s+pip\s+install\b|\b(node|python3?|ruby|perl|php)(\.exe)?["']?\s+(-e|-c|--eval)\b[^\n]{0,400}?\bhttps?\b)/i
+export const FETCH_RUN = /(\bDownload(File|String|Data)\b|\bInvoke-(WebRequest|RestMethod|Expression)\b|\b(iwr|irm|iex)\b|\bcurl\b|\bwget\b|\bWebClient\b|Start-BitsTransfer|Reflection\.Assembly\]?\s*::\s*Load|\bAssembly\]?\s*::\s*Load(From|File)?\b|\bnpx(\.cmd)?\s+(?:(?:-\S+\s+){0,20}(-y|--yes)\b|(?:-\S+\s+){21})|\bdotnet(\.exe)?["']?\s+(dnx|tool\s+exec)\b|\bpip3?(\.exe)?\s+install\b|-m\s+pip\s+install\b|\b(node|python3?|ruby|perl|php)(\.exe)?["']?\s+(-e|-c|--eval)\b[^\n]{0,400}?\bhttps?\b)/i
 
 // Windows programs that run or fetch code for someone else ("living off the land"), and encoded PowerShell.
-export const MSBUILD_LOLBIN = /\b(rundll32|regsvr32|mshta|certutil|bitsadmin|wscript|cscript|osk\.exe)\b|powershell(\.exe)?\s+(-\w+\s+)*-(e|enc|encodedcommand)\b/i
+export const MSBUILD_LOLBIN = /\b(rundll32|regsvr32|mshta|certutil|bitsadmin|wscript|cscript|osk\.exe)\b|powershell(\.exe)?\s+(?:(?:-\w+\s+){0,20}-(e|enc|encodedcommand)\b|(?:-\w+\s+){21})/i
 
 /**
  * A build file's text without its element names and <UsingTask TaskName="..."> values. Those name a task
@@ -382,7 +451,10 @@ function unicodeChecks(rel, text, kind, findings) {
 
 // child_process calls, written however they're imported (cp.execSync, execSync, require('child_process').exec).
 // A bare `.exec(` is only counted on a child_process-looking object, because RegExp#exec is everywhere.
-const PROC_CALL = /(?:\b(?:cp|child_process|childProcess|proc|\))\s*\.\s*exec|\b(?:execSync|execFileSync|spawnSync|execFile|spawn|fork)|(?<![.\w$])exec)\s*\(\s*['"`]?([^'"`)]{0,60})/g
+const PROC_CALL = /(?:\b(?:cp|child_process|childProcess|proc|\))\s*\.\s*exec|\b(?:execSync|execFileSync|spawnSync|execFile|spawn|fork)|(?<![.\w$])exec)\s*\(\s*(['"`]?)([^'"`)]{0,200})/g
+// The one process call a config file may make without a finding: a plain, read-only git command, whole and
+// literal. ("git rev-parse HEAD;curl ... | sh" starts with "git " too.)
+const HARMLESS_GIT = /^git (rev-parse|describe|log|show|branch|status|tag|rev-list|config --get|ls-files|remote get-url)( [\w./@^~:=%,+-]{1,80}){0,12}$/
 const NET_USE = /\b(https?\.(get|request)\s*\(|fetch\s*\(|axios\b|XMLHttpRequest|net\.connect|dgram\b|new\s+WebSocket\s*\()/
 const HOME_SECRETS = /(os\.homedir|process\.env\.(HOME|USERPROFILE)|~\/\.ssh|\.npmrc|\.gitconfig|\.aws\/credentials|id_rsa|id_ed25519|\.config\/gh)/
 export const CONFIG_FILE = /^(next|vite|vitest|tailwind|postcss|webpack|rollup|babel|jest|nuxt|svelte|astro|eslint|tsup|esbuild|metro|hardhat|prettier|playwright|cypress|docusaurus|remix|quasar|gatsby-(config|node)|karma\.conf|gulpfile|gruntfile)(\.config)?\.(c|m)?(j|t)s$|^\.(eslintrc|prettierrc|babelrc|mocharc|lintstagedrc)\.(c|m)?js$/i
@@ -509,11 +581,34 @@ function patternChecks(rel, text, ext, base, kind, findings, committed = () => f
       detail: 'Directory.Build.rsp is read automatically by `dotnet build`. It can load loggers (DLLs) and set properties that run code.' })
   }
 
+  // .gitattributes that make git write different bytes than it stores. git-bouncer checks out the stored
+  // bytes on both sides (RAW_CHECKOUT_ATTRIBUTES), but an ordinary `git checkout` or `git clone` later would
+  // apply these, so the files a person ends up with are not the ones that were checked.
+  if (base === '.gitattributes') {
+    const odd = []
+    for (const line of text.split(/\r?\n/)) {
+      if (/^\s*(#|$)/.test(line)) continue
+      for (const m of line.matchAll(/(?:^|\s)(working-tree-encoding=\S+|filter=\S+|ident)(?=\s|$)/g)) {
+        if (/^filter=lfs$/.test(m[1])) continue // Git LFS: reported on its own (LFS-CODE, LFS-POINTERS)
+        if (odd.length < 5) odd.push(line.trim().slice(0, 80))
+        break
+      }
+    }
+    if (odd.length) {
+      findings.add({ id: 'GIT-ATTRIBUTES-CONVERSION', severity: 'medium', file: rel, evidence: odd.join(' | '),
+        title: '.gitattributes makes git rewrite files on checkout',
+        detail: 'working-tree-encoding, filter and ident make git write different bytes to disk than the commit stores. git-bouncer checked the stored bytes, and wrote exactly those to your machine. A later checkout with your normal git settings (switching branches, `git stash`, a fresh `git clone`) applies these rules, so the files could then differ from what was checked.' })
+    }
+  }
+
   // Build/dev config files execute when you run the dev server, build, lint or test.
   if (CONFIG_FILE.test(base)) {
     // A config that only shells out to git (e.g. to stamp the commit SHA) is common and harmless.
     const calls = [...text.matchAll(PROC_CALL)]
-    const proc = calls.some(m => !/^git\s/.test(m[1]))
+    const proc = calls.some(m => {
+      const after = m.index + m[0].length // the literal must end here, and the argument with it
+      return !(m[1] && HARMLESS_GIT.test(m[2]) && text[after] === m[1] && /^\s*[),]/.test(text.slice(after + 1, after + 20)))
+    })
     const net = NET_USE.test(text)
     const home = HOME_SECRETS.test(text)
     const n = [proc, net, home].filter(Boolean).length
@@ -540,6 +635,27 @@ function binaryChecks(rel, buf, ext, findings) {
   })
   return true
 }
+
+/**
+ * The text rules for one piece of text as if it were the file at `rel`: indicators, hidden Unicode and the
+ * code patterns its name (or first line) selects. clone.js uses it for the text of a symlink, which is what
+ * lands on disk at the link's path when symlinks are written as plain files.
+ */
+export function textRules(rel, text, findings) {
+  const base = foldPath(path.posix.basename(rel))
+  let ext = path.posix.extname(base).slice(1)
+  let kind = kindOf(ext, base)
+  const shebang = kind === 'other' ? shebangLanguage(Buffer.from(text.slice(0, 300))) : null
+  if (shebang) { kind = 'exec'; ext = shebang }
+  for (const hit of matchIocStrings(text, TEXT_RULES_IOC ??= iocIndex())) {
+    findings.add({ id: 'IOC-MATCH', severity: 'critical', file: rel, evidence: `${hit.kind}: ${hit.needle}`,
+      title: `Contains a known ${hit.campaign} indicator (${hit.kind})`,
+      detail: `This exact value appears in public reporting on an active campaign (snapshot ${IOC_SNAPSHOT_DATE}): ${hit.source}` })
+  }
+  unicodeChecks(rel, text, kind, findings)
+  patternChecks(rel, text, ext, base, kind, findings)
+}
+let TEXT_RULES_IOC = null
 
 // Files that editors, AI agents and package managers read and act on by themselves, by folded path.
 const ACTS_ON = /(^|\/)(agents|claude|claude\.local|gemini)\.md$|^\.(cursorrules|windsurfrules)$|^\.github\/copilot-instructions\.md$|\.pth$|^\.(vscode|devcontainer|claude|cursor|gemini|roo|husky)\/|^\.(mcp|devcontainer)\.json$|\.code-workspace$|(^|\/)(package\.json|\.npmrc|\.yarnrc|\.yarnrc\.yml|\.pnpmfile\.c?m?js|bunfig\.toml|binding\.gyp)$/
@@ -628,6 +744,7 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
   const seen = new Set()
   let lfs = 0
   const unreadable = []
+  const largeFiles = []
   const { files, overflow } = await listFiles(root, findings, maxEntries, unreadable)
   if (overflow) stats.truncated = true
   // Any .NET build input: never PASS (dotnet-floor.js). A name check over this listing, so it doesn't
@@ -662,23 +779,25 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     if (st.size === 0) { await fh.close(); continue }
     if (stats.scanned >= MAX_FILES || stats.bytes > MAX_TOTAL_BYTES) { await fh.close(); stats.truncated = true; break }
 
-    const kind = kindOf(ext, base)
-    // Files a tool runs or obeys are read up to the code limit, and reported when even that isn't enough:
-    // code, build configs, and the files editors, agents and package managers act on (a padded AGENTS.md or
-    // .pth file must not hide what the rules below look for).
-    const codeOrConfig = kind === 'exec' || CONFIG_FILE.test(base) || actsOn(rel)
-    const limit = codeOrConfig ? MAX_CODE_FILE_BYTES : MAX_FILE_BYTES
+    let kind = kindOf(ext, base)
+    let scriptExt = ext
+    const limit = MAX_CODE_FILE_BYTES
     let buf
     try {
       const size = Math.min(st.size, limit)
       buf = Buffer.alloc(size)
       await fh.read(buf, 0, size, 0)
     } finally { await fh.close() }
+    // A script by its first line, whatever its name: it gets the rules of its interpreter's language.
+    const shebang = kind === 'other' ? shebangLanguage(buf) : null
+    if (shebang) { kind = 'exec'; scriptExt = shebang }
+    // Files a tool runs or obeys: code, build configs, and the files editors, agents and package managers act on.
+    const codeOrConfig = kind === 'exec' || CONFIG_FILE.test(base) || actsOn(rel)
     if (st.size > limit && codeOrConfig) {
       findings.add({ id: 'SCAN-LARGE-CODE-FILE', severity: 'medium', file: rel, evidence: `${(st.size / 1024 / 1024).toFixed(1)} MiB`,
         title: 'A code or config file is too large to scan completely',
         detail: `Only the first ${MAX_CODE_FILE_BYTES / 1024 / 1024} MiB were checked. Padding a file past a scanner's limit is a known way to hide a payload at the end, and this file runs as code. Treat the result as incomplete.` })
-    } else if (st.size > limit) stats.skippedLarge++
+    } else if (st.size > limit) { stats.skippedLarge++; if (largeFiles.length < 5) largeFiles.push(`${rel} (${(st.size / 1024 / 1024).toFixed(1)} MiB)`) }
 
     // Identical bytes are checked once, unless the name changes what they mean (code, config, fonts).
     // SHA-256, not SHA-1: with a SHA-1 collision an attacker could make a malicious file look like a
@@ -694,31 +813,56 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     const binary = !wide && buf.subarray(0, 8000).includes(0)
     if (binary && binaryChecks(rel, buf, ext, findings)) continue
     const head = buf.toString('latin1', 0, 80)
+    const pointer = isLfsPointer(buf, st.size)
 
+    // Is this the binary format its name says (a font, an image, an archive)? Judged by its header, and for
+    // images and archives also by being binary at all: "GIF89a" followed by a script is text.
+    let realFormat = false
     if (FONT_EXT.has(ext)) {
-      if (isRealFont(buf, ext, st.size)) continue // a real font: nothing else to check
-      if (!isLfsPointer(head)) {
+      if (isRealFont(buf, ext, st.size)) realFormat = true
+      else if (!pointer) {
         findings.add({ id: 'FILETYPE-FAKE-FONT', severity: 'high', file: rel, evidence: excerpt(head, 0, 60),
           title: ext === 'llf' ? 'File with the fake font extension .llf' : `.${ext} file that isn't a real font`,
-          detail: 'Its first bytes don\'t match any font format. PolinRider hid JavaScript in fake font files named like fa-solid-400.woff2 and fa-solid-300.llf.' })
+          detail: 'Its bytes don\'t match any font format (a real header in front of plain text counts too). PolinRider hid JavaScript in fake font files named like fa-solid-400.woff2 and fa-solid-300.llf.' })
       }
     } else if (magicOf(ext)) {
-      if (magicOf(ext).some(sig => startsWith(buf, sig))) continue // a real image/archive: nothing else to check
-      if (!isLfsPointer(head)) {
+      const magic = magicOf(ext).some(sig => startsWith(buf, sig))
+      if (magic && (binary || ext === 'pdf')) realFormat = true
+      else if (!pointer) {
         findings.add({ id: 'FILETYPE-MISMATCH', severity: binary ? 'medium' : 'high', file: rel, evidence: binary ? null : excerpt(head, 0, 60),
           title: binary ? `File named .${ext} doesn't look like a .${ext} file` : `File named .${ext} contains text`,
-          detail: 'Its first bytes don\'t match the format its name claims. Files that lie about their type are a common hiding place.' })
+          detail: 'Its bytes don\'t match the format its name claims (the right first bytes in front of plain text count too). Files that lie about their type are a common hiding place.' })
       }
     }
 
-    // Text rules run on anything that could be executed or parsed as code, even if it contains a NUL
-    // byte. (A single NUL used to be enough to make a file look "binary" and skip every rule.)
-    if (binary && kind === 'other' && !FONT_EXT.has(ext) && !magicOf(ext)) continue
+    // Binary data (a real font, image or archive, or a file of no known type with NUL bytes in it) can't be
+    // read as text, but it is still searched: for the known indicators, for runs of invisible Unicode tag
+    // characters, and for decode-and-run code in its readable stretches. A NUL byte used to switch every
+    // rule off for such a file, and four magic bytes did the same (1.1.0 audit).
+    if (realFormat || (binary && kind === 'other')) {
+      for (const hit of matchIocStrings(buf.toString('latin1'), ioc)) {
+        findings.add({ id: 'IOC-MATCH', severity: 'critical', file: rel, evidence: `${hit.kind}: ${hit.needle}`,
+          title: `Contains a known ${hit.campaign} indicator (${hit.kind})`,
+          detail: `This exact value appears in public reporting on an active campaign (snapshot ${IOC_SNAPSHOT_DATE}): ${hit.source}` })
+      }
+      if (hasTagRun(buf)) {
+        findings.add({ id: 'UNICODE-TAG-SMUGGLING', severity: 'high', file: rel, title: 'Unicode "tag" characters (invisible text)',
+          detail: 'A run of characters from the Unicode Tags block: invisible, but readable by programs and AI models. They have been used to hide instructions and payloads.' })
+      }
+      const readable = asciiStrings(buf)
+      const nested = readable.search(JS_NESTED)
+      if (nested !== -1) {
+        findings.add({ id: 'OBFUSCATION-DECODE-EXEC', severity: 'high', file: rel, evidence: excerpt(readable, nested),
+          title: 'Decodes data and executes it (inside a binary file)',
+          detail: 'A binary file holds script text that decodes a blob and runs it. Fonts, images and archives are used as carriers for code that a small loader elsewhere reads and runs.' })
+      }
+      continue
+    }
     // Each file is read the way its consumer reads it (textsOf): MSBuild, AI agents, shells and most tools
     // by byte-order mark or else as UTF-8, whatever an XML declaration says (1.1.0 review round 2, C1, and the
     // release audit); XML readers by their declaration, checked under both readings.
     const text = texts.text
-    if (isLfsPointer(text)) {
+    if (pointer) {
       lfs++
       if (kind === 'exec' || CONFIG_FILE.test(base) || actsOn(rel)) {
         findings.add({ id: 'LFS-CODE', severity: 'high', file: rel, title: 'Code stored in Git LFS',
@@ -735,7 +879,7 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
       // NuGet references to known-malicious packages are matched in dotnet.js, from the parsed XML, so an
       // attribute order, quote style, entity or property can't hide them (1.1.0 review finding M4).
       unicodeChecks(rel, t, kind, out)
-      patternChecks(rel, t, ext, base, kind, out, committed)
+      patternChecks(rel, t, scriptExt, base, kind, out, committed)
     }
     if (texts.alt === null) textChecks(text, findings)
     else for (const f of worseOf(text, texts.alt, textChecks)) findings.add(f)
@@ -755,8 +899,10 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
       detail: 'They were not scanned. In a fresh checkout every file should be readable, so this is unusual. Treat the result as incomplete.' })
   }
   if (stats.skippedLarge) {
-    findings.add({ id: 'SCAN-LARGE-FILES', severity: 'info', title: `${stats.skippedLarge} data file(s) larger than 2 MiB were only partly scanned`,
-      detail: 'The first 2 MiB of each was checked. (Code and config files are read up to 16 MiB, and reported on their own if they are larger.)' })
+    findings.add({ id: 'SCAN-LARGE-FILES', severity: 'medium', file: largeFiles[0].replace(/ \([^)]*\)$/, ''),
+      evidence: largeFiles.join(', ') + (stats.skippedLarge > largeFiles.length ? ` (+${stats.skippedLarge - largeFiles.length} more)` : ''),
+      title: `${stats.skippedLarge} file(s) larger than ${MAX_CODE_FILE_BYTES / 1024 / 1024} MiB were only partly scanned`,
+      detail: `Only the first ${MAX_CODE_FILE_BYTES / 1024 / 1024} MiB of each was checked; whatever comes after was not looked at. Large data, media and model files are ordinary, so this is not a sign of anything by itself, but the result is incomplete.` })
   }
   return stats
 }
