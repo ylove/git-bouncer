@@ -19,7 +19,7 @@
 // a pass. Findings have the same shape and severities as the sandbox scanner's (see src/verdict.js).
 // Only a bug, such as a malformed target, throws, and src/run.js turns a crash into an error exit.
 
-import { createMatcher, loose, stem, DISGUISE_KINDS, TYPO_KINDS } from './lookalike.js'
+import { createMatcher, loose, stem, DISGUISE_KINDS, TYPO_KINDS, NEAR_KIND } from './lookalike.js'
 import { KNOWN_OWNERS, FAMOUS_REPOS, NOT_THE_REAL_ONE, KNOWN_NEIGHBOURS, LISTS_CHECKED } from './known.js'
 import { loadIocs, indexIocRepos } from './known-bad.js'
 import { githubApi } from './github-api.js'
@@ -41,6 +41,11 @@ const STARS_MAX_AGE_DAYS = 180
 const DAY_MS = 24 * 60 * 60 * 1000
 const GITHUB_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/
 const GITHUB_FULL_NAME = /^([A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38})\/((?!\.{1,2}$)[A-Za-z0-9._-]{1,100})$/
+
+// What the publisher typed is only repeated when it has this plain shape (1.1.0 audit: a tag name with
+// no-break spaces read as "latest release v1.0, organization with a GitHub-verified domain, 48211 stars").
+const PLAIN_TAG = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$/
+const PLAIN_WEBSITE = /^(?:https?:\/\/)?[A-Za-z0-9](?:[A-Za-z0-9.-]{0,98}[A-Za-z0-9])?(?:\/[A-Za-z0-9._~/-]{0,80})?$/
 
 // Lookups by name use Object.hasOwn, so an owner called "constructor" can't match Object.prototype.
 const lookup = (table, name) => (Object.hasOwn(table, name.toLowerCase()) ? table[name.toLowerCase()] : undefined)
@@ -64,6 +69,7 @@ const HOW = {
   changed: (name, real) => `"${name}" is "${real}" with one character changed.`,
   'two-edits': (name, real) => `"${name}" is "${real}" with two characters different.`,
   stem: (name, real) => `"${name}" is the brand "${real}" with a word like "official", "labs" or "ai" added or left off.`,
+  near: (name, real) => `"${name}" is "${real}" with one letter changed for a similar-looking one.`,
 }
 
 /**
@@ -315,7 +321,8 @@ export async function idCheck(target, { api, now = Date.now(), iocs } = {}) {
   }
   if (org) {
     facts.verifiedOrg = org.is_verified === true
-    const website = typeof org.blog === 'string' && org.blog ? clean(org.blog, { max: 200 }) : null
+    // Free text the organization typed: repeated only when it is a plain web address.
+    const website = typeof org.blog === 'string' && PLAIN_WEBSITE.test(org.blog) ? org.blog : null
     const displayName = typeof org.name === 'string' ? org.name : ''
     facts.orgWebsite = website
     // A verified domain proves who controls the account, not that it's the brand its name suggests
@@ -324,17 +331,24 @@ export async function idCheck(target, { api, now = Date.now(), iocs } = {}) {
     const borrowsBrand = !servedTrusted && BRANDS.some(b => loose(login).includes(b) || loose(displayName).includes(b))
     if (facts.verifiedOrg && !borrowsBrand) {
       add('ID-VERIFIED-ORG', 'info', `"${login}" is a verified organization`,
-        `GitHub marks it as verified, which means it proved it controls a web domain. Its listed website is ${website ?? 'not given'}. Check which domain is verified on https://github.com/${login}: it should be the domain you'd expect for this publisher. Any organization can verify a domain it owns, so this tells you who runs the account, not whether to trust its code.`,
+        `GitHub marks it as verified, which means it proved it controls a web domain. Its listed website is ${website ? `"${website}"` : 'not given, or not a plain web address'}. Check which domain is verified on https://github.com/${login}: it should be the domain you'd expect for this publisher. Any organization can verify a domain it owns, so this tells you who runs the account, not whether to trust its code.`,
         website ?? undefined)
     }
   }
   if (releaseRes.ok) {
-    const tag = typeof releaseRes.json.tag_name === 'string' ? clean(releaseRes.json.tag_name, { max: 100 }) : null
+    // The tag name is the publisher's own text and lands next to git-bouncer's own facts, so only a plain
+    // version-like tag is repeated (no spaces of any kind, no commas, no quotes).
+    const rawTag = typeof releaseRes.json.tag_name === 'string' ? releaseRes.json.tag_name : null
+    const tag = rawTag !== null && PLAIN_TAG.test(rawTag) ? rawTag : null
     const published = parseDate(releaseRes.json.published_at)
     facts.latestRelease = tag
     facts.latestReleaseAt = published === null ? null : isoDate(published)
+    if (rawTag !== null && !tag) {
+      add('ID-LATEST-RELEASE', 'info', 'Latest release: its tag name is not shown',
+        "The tag has spaces, punctuation or other characters a plain version doesn't, so git-bouncer doesn't repeat it here. Look at the releases page yourself if the version matters.")
+    }
     if (tag) {
-      add('ID-LATEST-RELEASE', 'info', `Latest release: ${tag}`,
+      add('ID-LATEST-RELEASE', 'info', `Latest release: "${tag}"`,
         `${published === null ? 'The newest release' : `Published ${isoDate(published)}`}. If you were told to use a particular version, compare it with this one.`,
         tag)
     }
@@ -393,6 +407,16 @@ function ownerNameFindings(add, login, repo, { age, strict = false, via }) {
   const disguised = DISGUISE_KINDS.includes(look.kind)
   const typo = TYPO_KINDS.includes(look.kind)
   const old = age !== null && age >= YOUNG_DAYS
+  if (look.kind === NEAR_KIND) {
+    // One similar letter in a short name is often an unrelated account, so a long-established one is left
+    // alone. A new account (or one whose age couldn't be checked) with such a name is worth a look.
+    if (old) return
+    const ageNote = age === null ? " git-bouncer couldn't check how old the account is." : ` The account is only ${age} day${age === 1 ? '' : 's'} old.`
+    add('ID-LOOKALIKE-OWNER', 'medium', `The owner "${login}" is one letter away from "${real}": check it's who you meant${after}`,
+      `${HOW.near(login, real)}${ageNote} Make sure "${login}" is really the publisher you meant, and not someone borrowing ${real}'s name.`,
+      evidence)
+    return
+  }
   if (disguised || (typo && !old)) {
     const ageNote = typo ? (age === null ? " git-bouncer couldn't check how old the account is." : ` The account is only ${age} day${age === 1 ? '' : 's'} old.`) : ''
     const repoToo = famous && famous.owners.includes(real.toLowerCase())

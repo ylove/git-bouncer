@@ -83,6 +83,18 @@ test('review 3: the same typo-style name on a young account, or when GitHub cann
   assert.equal(unknown.verdict, 'fail')
 })
 
+test('1.1.0 audit: one similar-looking letter in a short listed name is a warning on a young account, nothing on an old one', async () => {
+  for (const name of ['gooqle', 'githuh', 'nodeis']) {
+    const young = await check(`github.com/${name}/tool`, healthy(`${name}/tool`, { owner: { created_at: daysAgo(20) } }))
+    assert.equal(sev(young, 'ID-LOOKALIKE-OWNER'), 'medium', name)
+    assert.match(young.byId['ID-LOOKALIKE-OWNER'].title, /one letter away/, name)
+    const unknown = await check(`github.com/${name}/tool`, { [`/repos/${name}/tool`]: RATE_LIMITED })
+    assert.equal(sev(unknown, 'ID-LOOKALIKE-OWNER'), 'medium', name)
+    const old = await check(`github.com/${name}/tool`, healthy(`${name}/tool`, { owner: { created_at: daysAgo(900) } }))
+    assert.equal(old.byId['ID-LOOKALIKE-OWNER'], undefined, name)
+  }
+})
+
 test('review 3: disguised characters stay high, however old the account', async () => {
   const r = await check('github.com/micr0s0ft/tools', healthy('micr0s0ft/tools', { owner: { created_at: daysAgo(5000) } }))
   assert.equal(sev(r, 'ID-LOOKALIKE-OWNER'), 'high')

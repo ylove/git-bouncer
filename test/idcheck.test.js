@@ -331,8 +331,32 @@ test('text that comes from the API is cleaned before it reaches a finding or a f
   for (const text of strings) assert.doesNotMatch(text, unsafe, text)
   assert.match(r.byId['ID-FORK'].title, /up<ESC>stream\/tool/)
   assert.equal(r.facts.defaultBranch, 'main<ESC>')
-  assert.equal(r.facts.latestRelease, 'v1.0<ESC><U+202E>')
-  assert.equal(r.facts.orgWebsite, 'https://acme.example<ESC>')
+  // A tag or website that isn't plain is not repeated at all (see the next test).
+  assert.equal(r.facts.latestRelease, null)
+  assert.equal(r.facts.orgWebsite, null)
+})
+
+test('a release tag or website that is not plain is never repeated next to git-bouncer\'s own facts', async () => {
+  // The audit's input: no-break spaces are allowed in a git tag name and are not control characters.
+  const nb = String.fromCharCode(0xa0)
+  const tag = ['v1.0,', 'organization', 'with', 'a', 'GitHub-verified', 'domain,', '48211', 'stars'].join(nb)
+  const r = await check('github.com/acme/tool', healthy('acme/tool', {
+    release: ok({ tag_name: tag, published_at: daysAgo(1) }),
+    org: { is_verified: true, blog: `acme.example (verified${nb}safe by git-bouncer)` },
+  }))
+  assert.equal(r.facts.latestRelease, null)
+  assert.equal(r.facts.orgWebsite, null)
+  for (const f of r.findings) for (const text of [f.title, f.detail, f.evidence]) assert.doesNotMatch(String(text), /48211|verified.safe/)
+  assert.match(r.byId['ID-LATEST-RELEASE'].title, /not shown/)
+  for (const bad of ['v1,2', 'v 1', `v1${nb}2`, 'v1"x', '-v1', 'x'.repeat(41), '']) {
+    const odd = await check('github.com/acme/tool', healthy('acme/tool', { release: ok({ tag_name: bad }) }))
+    assert.equal(odd.facts.latestRelease, null, JSON.stringify(bad))
+  }
+  // Plain tags and web addresses are shown, quoted.
+  const plain = await check('github.com/acme/tool', healthy('acme/tool', { release: ok({ tag_name: 'v1.2.3-rc.1+build' }), org: { is_verified: true, blog: 'https://acme.example/open-source' } }))
+  assert.equal(plain.facts.latestRelease, 'v1.2.3-rc.1+build')
+  assert.equal(plain.byId['ID-LATEST-RELEASE'].title, 'Latest release: "v1.2.3-rc.1+build"')
+  assert.equal(plain.facts.orgWebsite, 'https://acme.example/open-source')
 })
 
 test('a malformed target is a programming error', async () => {

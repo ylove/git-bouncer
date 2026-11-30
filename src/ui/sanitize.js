@@ -46,3 +46,53 @@ export function clean(value, { multiline = false, max = 2000 } = {}) {
   if (s.length > max) s = `${s.slice(0, max - 1)}…`
   return s
 }
+
+// Characters a terminal, a log viewer or a line-based parser can act on, which JSON.stringify leaves as they
+// are: DEL and the C1 controls (0x9b is a one-byte CSI on some terminals), bidi overrides and other
+// invisible format characters, the Unicode line and paragraph separators, and unassigned or private-use ones.
+const JSON_UNSAFE = /[\x7f-\x9f\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}]/gu
+
+/**
+ * JSON for machine-readable output (--json): valid JSON that loses nothing, in plain printable characters.
+ * JSON.stringify already escapes the C0 controls and lone surrogates; the rest are written as \uXXXX here.
+ * They can only occur inside strings, so the result parses back to exactly the same value.
+ * @param {unknown} value
+ * @param {number} [indent]
+ * @returns {string}
+ */
+export function safeJson(value, indent) {
+  return JSON.stringify(value, null, indent).replace(JSON_UNSAFE, ch =>
+    [...Array(ch.length).keys()].map(i => `\\u${ch.charCodeAt(i).toString(16).padStart(4, '0')}`).join(''))
+}
+
+// Blank on screen: every Unicode space, tabs and line breaks, and the Braille blank.
+const BLANKS = /[\s\p{Zs}⠀]+/gu
+
+/**
+ * clean(), then runs of blanks collapsed to one space: for one field of a line we print. A file name padded
+ * with hundreds of spaces could otherwise push its tail onto the next terminal line, where it would read
+ * like a line of ours.
+ */
+export function field(value, opts) {
+  return clean(String(value ?? '').replace(BLANKS, ' ').trim(), opts)
+}
+
+/**
+ * Break text into lines of at most `width` characters, at spaces where it can. The caller indents every
+ * line, so the terminal never wraps one and no part of an untrusted field starts at the left edge.
+ * @returns {string[]} at least one line
+ */
+export function wrap(text, width) {
+  const w = Math.max(20, width | 0)
+  const lines = []
+  let line = ''
+  for (let word of String(text).split(' ')) {
+    while (word.length > w) {
+      if (line) { lines.push(line); line = '' }
+      lines.push(word.slice(0, w)); word = word.slice(w)
+    }
+    if (line && line.length + 1 + word.length > w) { lines.push(line); line = word } else line = line ? `${line} ${word}` : word
+  }
+  lines.push(line)
+  return lines
+}

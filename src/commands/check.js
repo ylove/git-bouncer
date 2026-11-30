@@ -12,7 +12,7 @@ import { computeVerdict, EXIT } from '../verdict.js'
 import { handoff, HandoffError } from '../handoff.js'
 import { idCheck as realIdCheck } from '../idcheck/index.js'
 import { snykReady, snykTest, snykUnavailable } from '../snyk.js'
-import { clean } from '../ui/sanitize.js'
+import { clean, safeJson } from '../ui/sanitize.js'
 import { isGap, isFloor, DOTNET_FLOOR_ID } from '../../sandbox/scanner/findings.js'
 import { has } from '../proc.js'
 
@@ -40,7 +40,9 @@ function describePublisher(facts) {
   // so it is not repeated here as if it were verified.
   if (facts.verifiedOrg) parts.push('organization with a GitHub-verified domain')
   if (Number.isFinite(facts.stars)) parts.push(`${facts.stars} stars`)
-  if (facts.latestRelease) parts.push(`latest release ${facts.latestRelease}`)
+  // The tag is the publisher's own text (the ID check only passes on plain version-like tags): quoted, so
+  // it can't read as one of the facts around it.
+  if (facts.latestRelease) parts.push(`latest release "${facts.latestRelease}"`)
   return parts.join(', ')
 }
 
@@ -88,7 +90,10 @@ async function pickRuntime(options, deps) {
 /** Print exactly what a cloud runtime would run, without running anything. */
 async function printPlan(runtime, target, options, stdout) {
   const p = await runtime.plan({ url: target.url, ref: options.ref, nonce: '0'.repeat(32), sandboxDir: SANDBOX_DIR })
-  stdout.write(`${JSON.stringify({ runtime: runtime.name, steps: p.steps, files: p.files, notes: p.notes }, null, 2)}\n`)
+  const plan = { runtime: runtime.name, steps: p.steps, files: p.files, notes: p.notes }
+  // With --json the plan is part of the one JSON object the caller prints.
+  if (!options.json) stdout.write(`${safeJson(plan, 2)}\n`)
+  return plan
 }
 
 /**
@@ -99,12 +104,13 @@ async function printPlan(runtime, target, options, stdout) {
  */
 /**
  * What the sandbox runtime said about the run itself, beyond the report text.
- * @param {{exitCode?: number, timedOut?: boolean}} result
+ * @param {{exitCode?: number, timedOut?: boolean, truncated?: boolean}} result
  * @returns {string[]}
  */
 export function runtimeProblems(result) {
   const problems = []
   if (result?.timedOut) problems.push('the sandbox ran out of time')
+  if (result?.truncated) problems.push('the scanner printed more output than git-bouncer reads')
   if (result?.exitCode !== undefined && result.exitCode !== 0) {
     problems.push(`the scanner ended with exit code ${Number.isInteger(result.exitCode) ? result.exitCode : 'unknown'}`)
   }
@@ -115,6 +121,10 @@ export async function check(cmd, deps) {
   const { out, prompter, stdout, version } = deps
   const { target, options } = cmd
   const json = options.json
+  // --json promises exactly one JSON object on stdout on every way out of this function, with the repo's
+  // text escaped (safeJson), so a script never mistakes "no output" or a stray line for a result.
+  const emit = obj => { if (json) stdout.write(`${safeJson(obj)}\n`) }
+  const stopped = (stage, error, extra = {}) => emit({ verdict: 'incomplete', stage, target: target.display, error, findings: all, ...extra })
   const all = []
   let session = null
   let runtime = null
@@ -151,7 +161,7 @@ export async function check(cmd, deps) {
     if (early.verdict === 'fail') {
       out.verdict('fail', early.counts)
       out.note('Turned away at the door: nothing was downloaded.')
-      if (json) stdout.write(`${JSON.stringify({ verdict: 'fail', stage: 'id-check', target: target.display, findings: id.findings })}\n`)
+      emit({ verdict: 'fail', stage: 'id-check', target: target.display, findings: id.findings })
       return EXIT.FAIL
     }
 
@@ -159,11 +169,16 @@ export async function check(cmd, deps) {
     out.line()
     // A dry run only prints the cloud plan: it works before the cloud setup exists, so you can see what it needs.
     if (options.dryRun) {
-      if (!CLOUD[options.runtime]) { out.note('--dry-run only applies to --runtime gcp or aws.'); return EXIT.ERROR }
-      await printPlan(CLOUD[options.runtime]({}), target, options, stdout)
+      if (!CLOUD[options.runtime]) {
+        out.note('--dry-run only applies to --runtime gcp or aws.')
+        stopped('dry-run', '--dry-run only applies to --runtime gcp or aws')
+        return EXIT.ERROR
+      }
+      const plan = await printPlan(CLOUD[options.runtime]({}), target, options, stdout)
       const a = await CLOUD[options.runtime]({}).available().catch(e => ({ ok: false, reason: e.message }))
       if (!a.ok) out.note(`Not runnable yet: ${a.reason}`)
       out.note('Dry run: nothing was checked, so this exits 2, never 0.')
+      stopped('dry-run', 'dry run: nothing was checked', { plan })
       return EXIT.ERROR
     }
     out.step('Pat-down: cloning into a throwaway sandbox with none of your credentials')
@@ -181,15 +196,17 @@ export async function check(cmd, deps) {
         for (const step of offer.nextSteps || []) out.note(step)
         if (offer.installed) out.note('Installed. Run the same bouncer command again to check the repo.')
       }
+      stopped('sandbox', `no sandbox runtime is available: ${clean(picked.reasons.map(r => String(r).replace(/[.\s]+$/, '')).join('; '), { max: 300 })}`)
       return EXIT.ERROR
     }
 
     out.note(`using ${runtime.describe()}`)
     if (runtime.sweepStale) await runtime.sweepStale().catch(() => 0)
-    const image = runtime.ensureImage ? await runtime.ensureImage(version) : null
     const nonce = randomBytes(16).toString('hex')
     let result
     try {
+      // Building the sandbox image can fail too (no network, a full disk): the same plain error.
+      const image = runtime.ensureImage ? await runtime.ensureImage(version) : null
       // onSession hands us the sandbox's name before it starts, so an interrupt can always remove it, and
       // the cleanup below never depends on the error object.
       result = await runtime.scan({ url: target.url, ref: options.ref, nonce, image, sandboxDir: SANDBOX_DIR, onSession: s => { session = s } })
@@ -200,7 +217,7 @@ export async function check(cmd, deps) {
       if (e?.discardSandbox) keep = false // a sandbox that must not be used is removed even with --keep
       out.note(`The sandbox could not run: ${why}`)
       if (process.env.BOUNCER_DEBUG && e?.stack) process.stderr.write(`${clean(e.stack, { multiline: true })}\n`)
-      if (json) stdout.write(`${JSON.stringify({ verdict: 'incomplete', stage: 'sandbox', target: target.display, error: why, findings: id.findings })}\n`)
+      stopped('sandbox', why)
       return EXIT.ERROR
     }
     session = result.session
@@ -255,7 +272,7 @@ export async function check(cmd, deps) {
     if (report?.target?.commit) out.note(`scanned commit ${report.target.commit} (${report.stats?.files ?? '?'} files)`)
 
     if (json) {
-      stdout.write(`${JSON.stringify({ verdict: v.verdict, counts: v.counts, target: target.display, commit: report?.target?.commit ?? null, problems, findings: all })}\n`)
+      emit({ verdict: v.verdict, counts: v.counts, target: target.display, commit: report?.target?.commit ?? null, problems, findings: all })
       return v.exitCode
     }
     if (cmd.command === 'scan') return v.exitCode

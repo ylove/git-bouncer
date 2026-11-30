@@ -129,3 +129,12 @@ await run(process.execPath, ['-e', ${JSON.stringify(inner)}], { timeoutMs: 60000
   await new Promise(resolve => setTimeout(resolve, 300))
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the child got the signal')
 })
+
+test('run(): once the output cap is hit nothing more is kept, so the result is a cut and never has a hole', async () => {
+  // A small chunk, one that goes over the cap, then a small one again (which used to be appended).
+  const script = "process.stdout.write('A'.repeat(10)); setTimeout(() => { process.stdout.write('B'.repeat(100000)); setTimeout(() => process.stdout.write('TAIL'), 300) }, 300)"
+  const r = await run(process.execPath, ['-e', script], { maxStdout: 1000, timeoutMs: 20_000 })
+  assert.equal(r.code, 0)
+  assert.equal(r.truncated, true)
+  assert.equal(r.stdout, 'A'.repeat(10))
+})
