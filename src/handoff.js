@@ -84,6 +84,9 @@ export function hostGitEnv(env = process.env, { cwd = process.cwd() } = {}) {
 
 export class HandoffError extends Error {}
 
+// A package's place in a lockfile: node_modules/<name> or node_modules/@scope/<name>, nested any number of times.
+const LOCK_KEY = /^(node_modules\/(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*\/?)+$/i
+
 /** A lockfile generated in the sandbox must look exactly like an npm registry lockfile before it touches disk. */
 export function validateGeneratedLockfile(text) {
   let lock
@@ -91,10 +94,9 @@ export function validateGeneratedLockfile(text) {
   if (!lock || typeof lock !== 'object' || ![2, 3].includes(lock.lockfileVersion) || !lock.packages || typeof lock.packages !== 'object') {
     throw new HandoffError('the lockfile generated in the sandbox has an unexpected format')
   }
-  const KEY = /^(node_modules\/(@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*\/?)+$/i
   for (const [key, p] of Object.entries(lock.packages)) {
     if (key === '') continue
-    if (!KEY.test(key.replace(/\/$/, '')) || key.includes('..')) throw new HandoffError(`the generated lockfile has an unexpected entry (${key.slice(0, 80)})`)
+    if (!LOCK_KEY.test(key.replace(/\/$/, '')) || key.includes('..')) throw new HandoffError(`the generated lockfile has an unexpected entry (${key.slice(0, 80)})`)
     if (!p || typeof p !== 'object' || p.link || p.bundled || p.inBundle) throw new HandoffError(`the generated lockfile has a linked or bundled entry (${key.slice(0, 80)})`)
     if (p.hasShrinkwrap !== undefined && p.hasShrinkwrap !== false) throw new HandoffError(`the generated lockfile has a package that brings its own lockfile (${key.slice(0, 80)})`)
     const plain = typeof p.resolved === 'string' && (() => { try { return new URL(p.resolved).href === p.resolved && !/%2e/i.test(p.resolved) } catch { return false } })()
@@ -128,13 +130,22 @@ export function lockfileNotRegistryOnly(text) {
   // A relative path that stays inside the repo (workspace folders, links to them).
   const inside = r => typeof r === 'string' && r !== '' && !/^([A-Za-z]:|[\\/])/.test(r) && !/^\.\.(\/|$)/.test(path.posix.normalize(r.replace(/\\/g, '/')))
   const label = k => String(k).slice(0, 80)
+  // A workspace folder path: plain segments, none of them "..", ".", empty or starting with a dot.
+  const plainFolder = r => r.split('/').every(seg => seg !== '' && !seg.startsWith('.') && !/[\\:]/.test(seg))
   if (lock.packages && typeof lock.packages === 'object') {
     for (const [key, p] of Object.entries(lock.packages)) {
       if (key === '') continue
       if (!p || typeof p !== 'object') return `its lockfile has an unexpected entry (${label(key)})`
       if (!key.split('/').includes('node_modules')) {
-        if (inside(key)) continue // a workspace folder in the repo
+        if (inside(key) && plainFolder(key)) continue // a workspace folder in the repo
         return `its lockfile lists a project outside the repo (${label(key)})`
+      }
+      // "<workspace folder>/node_modules/<name>/node_modules/<name>...": nothing that climbs out (".."), no
+      // hidden or special folders (node_modules/.bin), no empty segments.
+      const at = key.indexOf('node_modules/')
+      const prefix = key.slice(0, at)
+      if ((prefix !== '' && !(prefix.endsWith('/') && inside(prefix.slice(0, -1)) && plainFolder(prefix.slice(0, -1)))) || !LOCK_KEY.test(key.slice(at))) {
+        return `its lockfile has an unexpected entry (${label(key)})`
       }
       if (p.inBundle || p.bundled) {
         // A bundled package ships inside its parent's tarball, which is hash-checked. npm ignores the flag on
@@ -269,7 +280,19 @@ export function submoduleHandoffNote(findings) {
 /** The install command for npm, the one package manager the sandbox actually runs. Constant arguments only. */
 export function installCommand(kind, { ignoreScripts }) {
   if (kind !== 'npm') return null
-  return ['npm', ['ci', ...(ignoreScripts ? ['--ignore-scripts'] : [])]]
+  // --allow-git=none: npm refuses every git dependency, wherever it is named (the lockfile check already
+  // refuses them in the repo's own lockfile; this also covers anything npm would find on its own, such as
+  // a lockfile shipped inside a package). To install a git dependency npm clones the repository and runs
+  // another npm inside it, under that repository's own settings.
+  return ['npm', ['ci', ...(ignoreScripts ? ['--ignore-scripts'] : []), '--allow-git=none']]
+}
+
+/** Does this npm know --allow-git (11.10.0 and later)? An older npm ignores the flag without a word. */
+export function npmSupportsAllowGit(version) {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(version ?? '').trim())
+  if (!m) return false
+  const [major, minor] = [Number(m[1]), Number(m[2])]
+  return major > 11 || (major === 11 && minor >= 10)
 }
 
 /** What we'd tell someone to run themselves when git-bouncer won't install for them. */
@@ -461,6 +484,12 @@ export async function handoff({ target, report, findings, dir, install, runtime,
       return { dest, installed: false, ignoreScripts, manual: 'npm ci --ignore-scripts' }
     }
     const [, args] = installCommand('npm', { ignoreScripts })
+    // Asked from the current folder, not from inside the clone, so nothing in the repo is read for it.
+    const npmVersion = (await run(npm.cmd, [...npm.args, '--version'], { cwd, env: { ...installEnv(process.env, { cwd: dest }), ...GIT_FIXED_ENV }, timeoutMs: 60_000 })).stdout.trim().split('\n').pop()
+    if (!npmSupportsAllowGit(npmVersion)) {
+      out.note(`Dependencies were not installed: your npm (${/^[\w.-]{1,30}$/.test(npmVersion) ? npmVersion : 'version unknown'}) is older than 11.10, the first that can be told to refuse git dependencies (--allow-git=none). Update npm, or install yourself with: cd ${dir} && npm ci --ignore-scripts`)
+      return { dest, installed: false, ignoreScripts, manual: 'npm ci --ignore-scripts' }
+    }
     out.step(`Installing dependencies: npm ${args.join(' ')}`)
     // npm runs with the same allowlisted environment, and any git it starts gets the same hardening.
     const [cmd, cmdArgs, extraEnv] = [npm.cmd, [...npm.args, ...args], GIT_FIXED_ENV]
