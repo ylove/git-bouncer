@@ -50,7 +50,7 @@ Every check, with its severity and a plain-language explanation: [docs/checks.md
 |---|---|
 | `bouncer scan <url>` | Check only; never touches your disk. Exit code 0 let in, 1 turned away, 3 warning, 2 incomplete/error (a .NET repo, or one with a build system git-bouncer doesn't model, is never 0: see [checks](docs/checks.md#build-systems-git-bouncer-doesnt-model)). Good for scripts. |
 | `bouncer clone <url> --ref v1.2.3` | Check a branch, tag or exact commit. |
-| `bouncer scan <url> --json` | Machine-readable result. Never asks, never installs. |
+| `bouncer scan <url> --json` | Machine-readable result ([fields](docs/json-output.md)). Never asks, never installs. |
 | `bouncer doctor` | Which sandbox runtimes and extras it can use here. |
 | `bouncer shell-init` | Opt in to `git clone <url> --bouncer` ([details](docs/shell-integration.md)). |
 

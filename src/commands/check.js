@@ -13,8 +13,8 @@ import { handoff, HandoffError } from '../handoff.js'
 import { idCheck as realIdCheck } from '../idcheck/index.js'
 import { snykReady, snykTest, snykUnavailable } from '../snyk.js'
 import { clean, safeJson } from '../ui/sanitize.js'
-import { jsonResult, ID_CHECK_FAILED, SANDBOX_ERROR } from '../json-result.js'
-import { COVERAGE_GAPS, isGap, isFloor, DOTNET_FLOOR_ID } from '../../sandbox/scanner/findings.js'
+import { jsonResult, reasonsFor, ID_CHECK_FAILED, SANDBOX_ERROR } from '../json-result.js'
+import { isGap, isFloor, DOTNET_FLOOR_ID } from '../../sandbox/scanner/findings.js'
 import { has } from '../proc.js'
 
 // isGap (imported above, shared with the scanner so its report caps never drop one): findings that mean
@@ -30,12 +30,6 @@ async function runIdCheck(target, deps) {
     // Never let an ID-check bug turn into a pass: report it as an incomplete check.
     return { findings: [{ id: 'ID-API-UNAVAILABLE', severity: 'low', title: 'The ID check could not run', detail: String(e && e.message ? e.message : e).slice(0, 300) }], facts: {}, complete: false }
   }
-}
-
-/** The scanner inside the sandbox ships a placeholder "0.0.0"; report git-bouncer's own version unless the report names a real one. */
-function scannerVersion(report, hostVersion) {
-  const v = report?.scanner?.version
-  return v && v !== '0.0.0' ? v : (report ? hostVersion : null)
 }
 
 /** One line about the publisher, from public GitHub metadata (all values are re-sanitized on print). */
@@ -132,9 +126,12 @@ export async function check(cmd, deps) {
   // text escaped (jsonResult writes it with safeJson), so a script never mistakes "no output" or a stray
   // line for a result. Every one carries the same envelope (docs/json-output.md).
   const emit = r => { if (json) stdout.write(`${jsonResult({ target: target.display, ...r })}\n`) }
+  // reason_codes: the gap and floor IDs among the findings, plus the host's own codes for what happened.
+  const reasons = (findings, ...codes) => reasonsFor(findings, [...codes, ...(idComplete ? [] : [ID_CHECK_FAILED])])
   // Nothing was checked (a dry run, no sandbox runtime, a sandbox that could not run): outcome "error".
-  const stopped = (stage, error, reasons = [], extra = {}) => emit({ verdict: 'incomplete', outcome: 'error', reasons, extra: { stage, error, findings: all, ...extra } })
+  const stopped = (stage, error, codes = [], extra = {}) => emit({ verdict: 'incomplete', outcome: 'error', reasons: reasons(all, ...codes), extra: { stage, error, findings: all, ...extra } })
   const all = []
+  let idComplete = true
   let session = null
   let runtime = null
   let keep = options.keep
@@ -161,6 +158,7 @@ export async function check(cmd, deps) {
     // 1. ID check, on this machine, before anything is downloaded.
     out.step('ID check: who published this, and is it who it claims to be?')
     const id = await runIdCheck({ ...target, ref: options.ref }, deps)
+    idComplete = id.complete !== false
     all.push(...id.findings)
     const who = describePublisher(id.facts)
     if (who) out.note(clean(who, { max: 200 }))
@@ -170,7 +168,7 @@ export async function check(cmd, deps) {
     if (early.verdict === 'fail') {
       out.verdict('fail', early.counts)
       out.note('Turned away at the door: nothing was downloaded.')
-      emit({ verdict: 'fail', outcome: 'fail', reasons: [ID_CHECK_FAILED], extra: { stage: 'id-check', findings: id.findings } })
+      emit({ verdict: 'fail', outcome: 'fail', reasons: reasons(id.findings, ID_CHECK_FAILED), extra: { stage: 'id-check', findings: id.findings } })
       return EXIT.FAIL
     }
 
@@ -281,11 +279,16 @@ export async function check(cmd, deps) {
     if (report?.target?.commit) out.note(`scanned commit ${report.target.commit} (${report.stats?.files ?? '?'} files)`)
 
     if (json) {
-      // "error" means the tool could not look (no usable report); "incomplete" means it looked and some checks did not finish.
+      // "error" means the tool could not look (no usable report); "incomplete" means it looked and some checks
+      // did not finish, or (sandbox_only) only a floor stands between this repo and a pass.
       const noReport = !report || report.status !== 'ok'
-      const outcome = v.verdict === 'incomplete' && noReport ? 'error' : v.verdict
-      const reasons = [...all.filter(f => COVERAGE_GAPS.has(f.id)).map(f => f.id), ...(noReport ? [SANDBOX_ERROR] : []), ...(id.complete === false ? [ID_CHECK_FAILED] : [])]
-      emit({ verdict: v.verdict, outcome, commit: report?.target?.commit, tree: report?.target?.tree, scannerVersion: scannerVersion(report, version), reasons, extra: { counts: v.counts, problems, findings: all } })
+      // The scanner that ran is the one in this package (every runtime is given our own sandbox folder), so its
+      // version is ours. The report's own version field is never printed: it comes from the sandbox.
+      emit({
+        verdict: v.verdict, outcome: v.verdict === 'incomplete' && noReport ? 'error' : v.verdict, sandboxOnly: floorOnly,
+        commit: report?.target?.commit, tree: report?.target?.tree, scannerVersion: report ? version : null,
+        reasons: reasons(all, ...(noReport ? [SANDBOX_ERROR] : [])), extra: { counts: v.counts, problems, findings: all },
+      })
       return v.exitCode
     }
     if (cmd.command === 'scan') return v.exitCode
