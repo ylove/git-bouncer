@@ -3,9 +3,10 @@
 
 import { parseArgs } from 'node:util'
 import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import { parseRepoUrl, validateRef, UsageError } from './url.js'
 import { EXIT } from './verdict.js'
-import { clean } from './ui/sanitize.js'
+import { clean, safeJson } from './ui/sanitize.js'
 import { createOutput } from './ui/output.js'
 import { createPrompter } from './ui/prompt.js'
 
@@ -72,6 +73,9 @@ export function parseCommand(argv, { asGitSubcommand = false } = {}) {
     throw new UsageError(e.message, 'Run "bouncer --help" for usage.')
   }
   const { values, positionals } = parsed
+  // Help exits 0 only when it is all that was asked for. `bouncer scan <url> -h` in a script would otherwise
+  // exit 0 with nothing checked, and so would a command line whose arguments went missing.
+  if (values.help && positionals.some(p => p !== 'help')) throw new UsageError('-h/--help can\'t be combined with a command.', 'Nothing was checked. Run "bouncer --help" on its own for usage.')
   if (values.help) return { command: 'help' }
   // `--version` means "print the version" only on its own. With a command it's almost certainly a git
   // option passed through a wrapper (`git clone -v <url> --bouncer`), and exiting 0 there would look
@@ -85,7 +89,7 @@ export function parseCommand(argv, { asGitSubcommand = false } = {}) {
     rest = [command, ...rest]
     command = 'clone'
   }
-  if (command === undefined) return { command: 'help' }
+  if (command === undefined) return { command: 'usage' }
   if (!COMMANDS.includes(command)) throw new UsageError(`Unknown command "${command}".`, 'Run "bouncer --help" for usage.')
 
   if (values.runtime !== undefined && !RUNTIMES.includes(values.runtime)) {
@@ -120,6 +124,12 @@ export function parseCommand(argv, { asGitSubcommand = false } = {}) {
         throw new UsageError(`The repo is named "${target.repo}", so it needs a folder name you choose.`, `Example: bouncer clone ${target.display} my-folder`)
       }
       dir = validateDir(rest[1] ?? target.repo)
+      if (rest[1] === undefined) {
+        // Same reason, for names that mean something to other tools: a repo called "node_modules" or "bin"
+        // would become the place your own project (or your shell) loads code from.
+        const why = riskyDefaultDir(dir)
+        if (why) throw new UsageError(`The repo is named "${target.repo}", ${why}, so it needs a folder name you choose.`, `Example: bouncer clone ${target.display} my-folder`)
+      }
     }
     return { command, target, dir, options }
   }
@@ -136,7 +146,8 @@ export function parseCommand(argv, { asGitSubcommand = false } = {}) {
  * The clone destination: a relative path inside the current folder, made of plain names.
  * Refused: absolute paths, "..", Windows drive and network paths, names starting with "-" (option
  * injection) or "." (".git", ".vscode": see CVE-style folder planting), anything that is ".git" once
- * case and trailing dots/spaces are ignored (case-insensitive filesystems), and non-ASCII.
+ * case and trailing dots/spaces are ignored (case-insensitive filesystems), Windows device names
+ * ("aux", "con.txt"), and non-ASCII.
  */
 export function validateDir(dir) {
   const refuse = () => { throw new UsageError('That destination folder name is not allowed.', 'Use a plain relative folder name like "my-copy" (letters, digits, - _ . and /).') }
@@ -145,10 +156,40 @@ export function validateDir(dir) {
   const parts = dir.replace(/\/+$/, '').split('/')
   for (const part of parts) {
     const folded = part.toLowerCase().replace(/[. ]+$/, '')
-    if (part === '' || part.startsWith('.') || part.startsWith('-') || folded === 'git' || /^git~\d+$/.test(folded)) refuse()
+    if (part === '' || part.startsWith('.') || part.startsWith('-') || folded === 'git' || /^git~\d+$/.test(folded) || WINDOWS_DEVICE.test(folded)) refuse()
   }
   return parts.join('/')
 }
+
+// Folder names that package managers and shells load code from without being asked.
+const LOADED_BY_TOOLS = new Set(['node_modules', 'bin', 'sbin', 'vendor', 'site-packages', 'bower_components', 'jspm_packages', '__pypackages__'])
+// Windows device names: "aux", "con.txt" and friends are devices there, not folders.
+const WINDOWS_DEVICE = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9]|lpt[0-9])(\..*)?$/
+
+/**
+ * Why a folder name taken from the repo's own name must not be used without the user choosing it, or null.
+ * @param {string} dir  a name validateDir() accepted
+ * @param {{env?: Record<string, string|undefined>, cwd?: string, platform?: string}} [opts]
+ * @returns {string|null}
+ */
+export function riskyDefaultDir(dir, { env = process.env, cwd = process.cwd(), platform = process.platform } = {}) {
+  const folded = dir.toLowerCase().replace(/[. ]+$/, '')
+  if (LOADED_BY_TOOLS.has(folded)) return 'a folder name that other tools load code from'
+  const p = platform === 'win32' ? path.win32 : path.posix
+  const fold = s => (platform === 'win32' || platform === 'darwin' ? s.toLowerCase() : s)
+  const dest = fold(p.resolve(cwd, dir))
+  const value = (platform === 'win32' ? env.PATH ?? env.Path ?? env.path : env.PATH) ?? ''
+  for (const entry of value.split(platform === 'win32' ? ';' : ':')) {
+    if (!entry || !p.isAbsolute(entry)) continue
+    const e = fold(p.resolve(entry))
+    // The new folder would be a PATH folder, or hold one: its files would become commands.
+    if (e === dest || e.startsWith(dest + p.sep)) return 'and a folder of that name here is on your PATH'
+  }
+  return null
+}
+
+/** Did the command line ask for --json? Looked up by hand, for errors that happen before or while parsing. */
+export const wantsJson = argv => { const end = argv.indexOf('--'); return (end === -1 ? argv : argv.slice(0, end)).includes('--json') }
 
 /** Run the CLI. Returns the process exit code instead of exiting, so it's testable. */
 export async function main(argv, { asGitSubcommand = false, stdout = process.stdout, stderr = process.stderr, ...deps } = {}) {
@@ -159,6 +200,8 @@ export async function main(argv, { asGitSubcommand = false, stdout = process.std
     if (e instanceof UsageError) {
       stderr.write(`bouncer: ${clean(e.message)}\n`)
       if (e.hint) stderr.write(`  ${clean(e.hint)}\n`)
+      // --json promises one JSON object on every way out, so a script never reads "no output" as a result.
+      if (wantsJson(argv)) stdout.write(`${safeJson({ verdict: 'incomplete', stage: 'usage', error: e.message, findings: [] })}\n`)
       return EXIT.ERROR
     }
     throw e
@@ -168,6 +211,11 @@ export async function main(argv, { asGitSubcommand = false, stdout = process.std
     case 'help':
       stdout.write(`${HELP}\n`)
       return EXIT.PASS
+    case 'usage':
+      // Nothing was asked for, so nothing was checked: the help goes to stderr and the exit code says so.
+      stderr.write(`${HELP}\n`)
+      if (wantsJson(argv)) stdout.write(`${safeJson({ verdict: 'incomplete', stage: 'usage', error: 'no command given', findings: [] })}\n`)
+      return EXIT.ERROR
     case 'version':
       stdout.write(`${VERSION}\n`)
       return EXIT.PASS
@@ -191,7 +239,7 @@ export async function main(argv, { asGitSubcommand = false, stdout = process.std
     }
     case 'doctor': {
       const { doctor } = await import('./commands/doctor.js')
-      return doctor({ out: createOutput(stdout) })
+      return doctor({ out: createOutput(stdout), version: VERSION })
     }
     default:
       // The remaining commands arrive in the following pull requests (see the issue tracker).

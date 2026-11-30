@@ -86,6 +86,9 @@ export function run(cmd, args, { cwd, env = process.env, timeoutMs = 120_000, in
     }, timeoutMs)
     if (!inherit) {
       child.stdout.on('data', b => {
+        // Once over the cap, nothing more is kept: the result is a cut-off beginning, never a text with a
+        // hole in it (a small later chunk used to be appended after a dropped large one).
+        if (truncated) return
         if (stdout.length + b.length > maxStdout) { truncated = true; return }
         stdout += b.toString('utf8')
       })
