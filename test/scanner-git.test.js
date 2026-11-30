@@ -93,7 +93,9 @@ test('RAW_CHECKOUT_ATTRIBUTES: a checkout writes the stored bytes, whatever .git
   const { RAW_CHECKOUT_ATTRIBUTES } = await import('../sandbox/scanner/findings.js')
   const root = fs.mkdtempSync(p.join(os.tmpdir(), 'bouncer-attr-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull }
+  // An empty file, not the null device: git on Windows cannot read \\.\nul as a config file.
+  fs.writeFileSync(p.join(root, 'gitconfig'), '')
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: p.join(root, 'gitconfig') }
   const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'core.autocrlf=false', '-c', 'protocol.file.allow=always', ...args], { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] })
   const src = p.join(root, 'src'); fs.mkdirSync(src)
   git(src, 'init', '-q')

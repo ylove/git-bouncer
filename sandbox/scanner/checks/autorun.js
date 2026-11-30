@@ -312,7 +312,8 @@ function hostAccess(conf) {
 // it looks for the same things in the text, and reports the constructs that could hide them.
 const COMPOSE_BAD = /privileged\s*:\s*["']?(true|yes|on)\b|\b(pid|ipc|userns_mode|uts|cgroup)\s*:\s*["']?host\b|docker\.sock|podman\.sock|containerd\.sock|ssh-auth\.sock|SSH_AUTH_SOCK|\/\.(ssh|aws|azure|kube|gnupg|docker|config|cargo|m2)\b|\.npmrc\b|\.netrc\b|\.git-credentials|\.gitconfig|\.pypirc|\$\{?(HOME|USERPROFILE)\b|(^|[\s"'[,-])~\/|^\s*devices\s*:|^\s*-\s*["']?\/(Users|home|root|etc|var|private|mnt\/[a-z])?\/?:|(source|src)\s*[:=]\s*["']?\/(Users|home|root)?\/?["']?\s*(,|$)/im
 const COMPOSE_CAPS = /\b(SYS_ADMIN|SYS_MODULE|SYS_RAWIO|SYS_BOOT|NET_ADMIN|DAC_READ_SEARCH|DAC_OVERRIDE|MKNOD|BPF)\b|cap_add\s*:\s*(\[\s*["']?ALL\b|\r?\n\s*-\s*["']?ALL\b)/
-const COMPOSE_UNMODELED = /^\s*(extends|include)\s*:|<<\s*:|:\s*[&*][A-Za-z_]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\$\{?[A-Za-z_]/m
+// Two groups on purpose: only the first is tied to the start of a line.
+const COMPOSE_UNMODELED = /(^\s*(extends|include)\s*:)|(<<\s*:|:\s*[&*][A-Za-z_]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\$\{?[A-Za-z_])/m
 
 /**
  * VS Code's JSON scanner treats these as blanks between tokens (JavaScript's \s has no U+200B) and these
