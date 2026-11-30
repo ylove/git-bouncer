@@ -58,10 +58,12 @@ const HARMLESS_NPMRC = new Set(['save-exact', 'save-prefix', 'save', 'save-dev',
   'fetch-retry-mintimeout', 'fetch-retry-maxtimeout', 'fetch-timeout', 'maxsockets', 'network-concurrency', 'child-concurrency',
   'foreground-scripts', 'omit', 'include', 'workspaces-update', 'install-strategy', 'legacy-bundling', 'global-style', 'resolution-mode',
   'engine-strict', 'side-effects-cache', 'package-import-method', 'virtual-store-dir-max-length', 'dedupe-direct-deps', 'email', 'always-auth',
-  'ignore-workspace-root-check', 'strict-dep-builds', 'minimum-release-age', 'ignore-pnpmfile', 'verify-deps-before-run', 'optional'])
+  'ignore-workspace-root-check', 'strict-dep-builds', 'minimum-release-age', 'ignore-pnpmfile', 'verify-deps-before-run', 'optional',
+  // Seen in well-known repos (express, chalk, got, zod): no lockfile kept, release-age waits, store layout.
+  'package-lock', 'min-release-age', 'minimum-release-age-exclude', 'enable-global-virtual-store', 'hoist-workspace-packages'])
 // Harmless only with this value (the safe direction).
 const HARMLESS_NPMRC_VALUES = new Map([['ignore-scripts', 'true'], ['package-lock', 'true'], ['strict-ssl', 'true'], ['replace-registry-host', 'npmjs'],
-  ['frozen-lockfile', 'true'], ['prefer-frozen-lockfile', 'true'], ['verify-store-integrity', 'true'], ['offline', 'false']])
+  ['frozen-lockfile', 'true'], ['prefer-frozen-lockfile', 'true'], ['verify-store-integrity', 'true'], ['offline', 'false'], ['allow-git', 'none']])
 
 // Packages whose install scripts are well known and expected (native binaries, prebuilt downloads).
 // Only trusted when the package really came from the npm registry. Additions need a reason.
@@ -772,7 +774,7 @@ export function isMalwareAdvisory(v) {
   if (String(v.id).startsWith('MAL-') || (Array.isArray(v.aliases) ? v.aliases : []).some(a => String(a).startsWith('MAL-'))) return true
   const cwes = v.database_specific && Array.isArray(v.database_specific.cwe_ids) ? v.database_specific.cwe_ids.map(String) : []
   if (cwes.includes('CWE-506') || cwes.includes('CWE-912')) return true
-  return /\bmalware\b|\bbackdoor(ed|s)?\b|embedded malicious code|malicious (package|code|version|release|dependency|payload|script|commit|update)/i.test(String(v.summary ?? ''))
+  return /\bmalware\b|\bbackdoor(ed|s)?\b|embedded malicious code|malicious (package|version|release|dependency|payload|commit|update)/i.test(String(v.summary ?? ''))
 }
 
 /**
@@ -1252,7 +1254,13 @@ async function otherEcosystemChecks(root, other, findings) {
       [/(^|[\s.{"'])runner["']?\s*=/im, 'a runner for every `cargo run` and `cargo test`'], [/(^|[\s.{"'])linker["']?\s*=/im, 'the linker program'], [/credential-provider|credential-process/i, 'a credential helper program'],
       [/(^|\n)\s*\[\s*alias\s*\]|(^|[\s{"'])alias\./i, 'command aliases'], [/(^|\n)\s*\[\s*env\s*\]|(^|[\s{"'])env\./i, 'environment variables for every build'], [/build-std|target-dir\s*=\s*["'](\/|\.\.)/i, 'build settings outside the project']]
       .filter(([re]) => re.test(text)).map(([, why]) => why)
-    if (runs.length) findings.add({ id: 'CARGO-CONFIG-EXEC', severity: 'high', file, evidence: runs.join('; ').slice(0, 240),
+    // A linker named as a bare program (`linker = "aarch64-linux-gnu-gcc"`, the usual cross-compiling setup) starts a
+    // program from your PATH, not one the repo ships: a warning. A path, or anything else on the list, is high.
+    const LINKER = 'the linker program'
+    const linkers = [...text.matchAll(/(?:^|[\s.{"'])linker["']?\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^\n]*))/gim)].map(m => m[1] ?? m[2] ?? m[3] ?? '')
+    const plainLinkers = linkers.length > 0 && linkers.every(v => /^[A-Za-z0-9][A-Za-z0-9_.+-]{0,80}$/.test(v))
+    const onlyPlainLinker = runs.length === 1 && runs[0] === LINKER && plainLinkers
+    if (runs.length) findings.add({ id: 'CARGO-CONFIG-EXEC', severity: onlyPlainLinker ? 'medium' : 'high', file, evidence: runs.join('; ').slice(0, 240),
       title: '.cargo/config.toml chooses programs that cargo runs',
       detail: 'Cargo reads this file for every command in the folder, including the `cargo metadata` that rust-analyzer runs when an editor opens the project. These settings name programs cargo starts (a compiler wrapper, a linker, a test runner, aliases) or set the environment for them, so opening or building the project runs what the repo chose.' })
     const servers = []
@@ -1528,7 +1536,10 @@ export async function dependencyChecks(root, findings, { osvBin = 'osv-scanner',
       'strictpeerdependencies', 'dedupepeerdependents', 'resolutionmode', 'saveexact', 'saveprefix', 'linkworkspacepackages', 'preferworkspacepackages',
       'sharedworkspacelockfile', 'saveworkspaceprotocol', 'enableprepostscripts', 'enginestrict', 'neverbuiltdependencies', 'ignoredbuiltdependencies', 'minimumreleaseage',
       'peerdependencyrules', 'allowedeprecatedversions', 'ignoredoptionaldependencies', 'injectworkspacepackages', 'dedupeinjecteddeps', 'pnpmfile', 'globalpnpmfile',
-      'ignorepnpmfile', 'strictdepbuilds', 'verifydepsbeforerun', 'managepackagemanagerversions', 'packagemanagerstrict', 'packagemanagerstrictversion', 'cleanupunusedcatalogs', 'catalogmode'])
+      'ignorepnpmfile', 'strictdepbuilds', 'verifydepsbeforerun', 'managepackagemanagerversions', 'packagemanagerstrict', 'packagemanagerstrictversion', 'cleanupunusedcatalogs', 'catalogmode',
+      // Seen in well-known repos (vite, vue, date-fns, zustand): which dependencies may run build scripts (pnpm 10's default-deny
+      // list), release-age waits, peer handling, the script shell emulator.
+      'allowbuilds', 'onlybuiltdependencies', 'minimumreleaseageexclude', 'minimumreleaseagestrict', 'dedupepeers', 'trustpolicy', 'trustpolicyexclude', 'shellemulator'])
     const unknownKeys = []
     for (const line of text.split(/[\r\n]+/)) {
       if (!line || /^[ \t#]/.test(line) || /^(---|\.\.\.)\s*$/.test(line) || /^-(\s|$)/.test(line)) continue

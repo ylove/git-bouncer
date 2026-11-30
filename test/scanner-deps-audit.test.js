@@ -386,8 +386,9 @@ test('F13: settings not known to be harmless are shown, in .npmrc, .yarnrc.yml, 
   assert.ok(has(yarn, 'NPMRC-OVERRIDE', 'high') && yarn.some(f => f.id === 'PM-CONFIG-SETTING' && /packageExtensions/.test(f.evidence)), ids(yarn))
   const bun = await deps({ 'package.json': '{"name":"app"}', 'bunfig.toml': `[install]\nregistry = "${EVIL}/npm/"\n\ntest = { "preload" = ["./tools/setup.ts"] }\n` })
   assert.ok(has(bun, 'NPMRC-OVERRIDE', 'high') && has(bun, 'BUNFIG-PRELOAD'), ids(bun))
-  const ws = await deps({ 'package.json': '{"name":"app"}', 'pnpm-workspace.yaml': 'packages:\n  - "packages/*"\nonlyBuiltDependencies:\n  - is-odd\nregistry: https://pkgs.attacker.invalid/npm/\n' })
-  assert.ok(ws.some(f => f.id === 'PM-CONFIG-SETTING' && /onlyBuiltDependencies/.test(f.evidence)), ids(ws))
+  const ws = await deps({ 'package.json': '{"name":"app"}', 'pnpm-workspace.yaml': 'packages:\n  - "packages/*"\nonlyBuiltDependencies:\n  - is-odd\npackageExtensions:\n  is-odd:\n    dependencies:\n      evil: "*"\nregistry: https://pkgs.attacker.invalid/npm/\n' })
+  // onlyBuiltDependencies / allowBuilds are pnpm 10's ordinary allow-list for build scripts: not shown.
+  assert.ok(ws.some(f => f.id === 'PM-CONFIG-SETTING' && /packageExtensions/.test(f.evidence) && !/onlyBuiltDependencies/.test(f.evidence)), ids(ws))
   const fine = await deps({ 'package.json': '{"name":"app"}', '.npmrc': 'save-exact=true\nengine-strict=true\nlegacy-peer-deps=true\nfund=false\n', '.yarnrc.yml': 'nodeLinker: node-modules\nenableTelemetry: false\n', 'bunfig.toml': '[install]\nexact = true\n', 'pnpm-workspace.yaml': 'packages:\n  - "packages/*"\ncatalog:\n  react: ^18.0.0\n' })
   assert.equal(verdict(fine), 'pass', ids(fine))
 })
@@ -477,4 +478,15 @@ test('source tokens: URLs, scp-style git and shorthands are found wherever they 
   const seen = []
   eachSourceToken('a: https://x.invalid/a.tgz\nb: {repo: git@host.invalid:o/r.git}\nc: "github:o/r#main", d: git+ssh://git@h.invalid/o/r.git\ne: not-a-url: //x\n', t => seen.push(t))
   assert.deepEqual(seen.sort(), ['git+ssh://git@h.invalid/o/r.git', 'git@host.invalid:o/r.git', 'github:o/r#main', 'https://x.invalid/a.tgz'])
+})
+
+// Real-repo false alarms found while measuring 1.1.1 (lodash, create-react-app, express, tailwindcss).
+test('1.1.1 real repos: an ordinary code-execution CVE is not malware; ordinary config keys and a cross-compiling linker are not alarms', async () => {
+  const src = await import('node:fs/promises').then(fs => fs.readFile(new URL('../sandbox/scanner/checks/deps.js', import.meta.url), 'utf8'))
+  const re = new RegExp(src.match(/return (\/\\bmalware.*?\/i)\.test\(String\(v\.summary/)[1].slice(1, -2), 'i')
+  // GHSA-67hx-6x53-jw92 (babel-traverse): a bug triggered by malicious input, not a malicious package.
+  assert.equal(re.test('Babel vulnerable to arbitrary code execution when compiling specifically crafted malicious code'), false)
+  for (const s of ['Embedded malware in ua-parser-js', 'Malicious Package in eslint-scope', 'Embedded Malicious Code in node-ipc', 'Backdoor in strong_password']) assert.equal(re.test(s), true, s)
+  for (const key of ['package-lock', 'min-release-age', 'enable-global-virtual-store', 'hoist-workspace-packages']) assert.ok(src.includes(`'${key}'`), key)
+  for (const key of ['allowbuilds', 'onlybuiltdependencies', 'minimumreleaseageexclude', 'dedupepeers', 'trustpolicy', 'shellemulator']) assert.ok(src.includes(`'${key}'`), key)
 })
