@@ -61,8 +61,9 @@ test('the container flags are the hardened set, with no mounts and no environmen
 })
 
 test('only npm is installed automatically, lockfile-exact, with an ignore-scripts variant', () => {
-  assert.deepEqual(installCommand('npm', { ignoreScripts: false }), ['npm', ['ci']])
-  assert.deepEqual(installCommand('npm', { ignoreScripts: true }), ['npm', ['ci', '--ignore-scripts']])
+  // --allow-git=none: host npm never fetches a git dependency (1.1.0 audit, HOST-01).
+  assert.deepEqual(installCommand('npm', { ignoreScripts: false }), ['npm', ['ci', '--allow-git=none']])
+  assert.deepEqual(installCommand('npm', { ignoreScripts: true }), ['npm', ['ci', '--ignore-scripts', '--allow-git=none']])
   for (const kind of ['yarn', 'pnpm', 'bun', 'none']) assert.equal(installCommand(kind, {}), null, kind)
   assert.match(manualInstallHint('pnpm'), /--ignore-scripts/)
 })
