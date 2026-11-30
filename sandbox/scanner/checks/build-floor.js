@@ -79,7 +79,7 @@ const ECOSYSTEMS = [
     names: ['build.zig', 'build.zig.zon'],
     why: 'build.zig is a Zig program that runs on `zig build`, and the Zig language server can run it when an editor opens the folder.' },
   { key: 'GAME-ENGINE', label: 'a game engine project (Unity, Godot or Unreal)',
-    names: ['project.godot'], patterns: [/\.uproject$/, /\.uplugin$/], within: [['projectsettings', /^projectversion\.txt$/]],
+    names: ['project.godot'], patterns: [/\.uproject$/, /\.uplugin$/, /\.asmdef$/, /\.asmref$/], within: [['projectsettings', /^(projectversion\.txt|projectsettings\.asset)$/]],
     why: 'Game engine editors compile and run a project\'s editor scripts and plugins when they open it (Unity `[InitializeOnLoad]` scripts, Godot `@tool` scripts, Unreal build steps and plugins).' },
   { key: 'CLOJURE', label: 'Clojure (Leiningen)',
     names: ['project.clj', 'build.boot', 'profiles.clj'],
@@ -132,6 +132,27 @@ export function buildEcosystemsOf(rel) {
 }
 
 /**
+ * Unity's Packages/manifest.json files: the ones with an Assets/ or ProjectSettings/ folder beside the
+ * Packages/ folder. Unity opens such a folder as a project even without ProjectSettings/ProjectVersion.txt,
+ * fetches the packages the manifest names (git URLs included) and runs their editor scripts and the
+ * project's (1.1.0 audit, D-01). A Packages/manifest.json with neither folder beside it is something else.
+ * One pass over the listing.
+ * @param {string[]} files
+ * @returns {string[]}
+ */
+export function unityManifests(files) {
+  const roots = new Set() // folded folders that hold an assets/ or projectsettings/ folder with a file in it
+  const manifests = []
+  for (const rel of files) {
+    const parts = foldPath(String(rel).replace(/\\/g, '/')).split('/').filter(Boolean)
+    const n = parts.length
+    for (let k = 0; k < n - 1; k++) if (parts[k] === 'assets' || parts[k] === 'projectsettings') roots.add(parts.slice(0, k).join('/'))
+    if (n >= 2 && parts[n - 1] === 'manifest.json' && parts[n - 2] === 'packages') manifests.push([parts.slice(0, n - 2).join('/'), rel])
+  }
+  return manifests.filter(([root]) => roots.has(root)).map(([, rel]) => rel)
+}
+
+/**
  * Add one BUILD-UNVERIFIED-<ECOSYSTEM> finding for each build system this listing has inputs for.
  * @param {import('../findings.js').Findings} findings
  * @param {string[]} files  the full repo listing
@@ -139,13 +160,13 @@ export function buildEcosystemsOf(rel) {
  */
 export function addBuildFloors(findings, files) {
   const hits = new Map()
-  for (const rel of files) {
-    for (const key of buildEcosystemsOf(rel)) {
-      const list = hits.get(key) || []
-      if (list.length < 4) list.push(rel)
-      hits.set(key, list)
-    }
+  const hit = (key, rel) => {
+    const list = hits.get(key) || []
+    if (list.length < 4) list.push(rel)
+    hits.set(key, list)
   }
+  for (const rel of files) for (const key of buildEcosystemsOf(rel)) hit(key, rel)
+  for (const rel of unityManifests(files)) hit('GAME-ENGINE', rel)
   for (const e of ECOSYSTEMS) {
     const list = hits.get(e.key)
     const id = buildFloorId(e.key)
