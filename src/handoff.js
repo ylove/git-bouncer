@@ -5,14 +5,18 @@
 // Time-of-check vs time-of-use: between the scan and this clone, the repo's owner could push something
 // new, or serve this machine different data than it served the sandbox. So nothing is cloned: an empty
 // repository is created and only the commit the sandbox scanned is fetched, by its ID, and the commit and
-// tree IDs are verified. Git object IDs are hashes of content. With filters, hooks and LFS switched off
-// (below), what git writes to disk is exactly what it stores, so matching IDs mean matching files.
+// tree IDs are verified. Git object IDs are hashes of content, but they describe what git STORES. What git
+// writes to disk can differ: .gitattributes can ask for line-ending or encoding conversion (and git on
+// two systems converts differently), and a filesystem can fold two names into one. So conversions,
+// filters, hooks and LFS are switched off (HOST_GIT and RAW_CHECKOUT_ATTRIBUTES), and then nothing is
+// taken on trust: every file on disk is hashed and compared with the ID git stored for it.
 //
 // Nothing here runs inside the new folder until it's verified, and nothing ever resolves a program from
 // inside it: a repo can ship its own `npm.cmd` or `node_modules/.bin/git`, and on Windows the current
 // folder is searched before PATH.
 
 import { lstat, rm, mkdir, writeFile, readdir, open, constants, realpath } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { devNull } from 'node:os'
 import path from 'node:path'
 import { run, which, trustedPathDirs } from './proc.js'
@@ -31,7 +35,47 @@ export const HOST_GIT = [
   // Symlinks are written as small text files holding their target, exactly as the sandbox saw them.
   // A link can't redirect a later tool (npm, your editor) to files the scan never looked at.
   '-c', 'core.symlinks=false',
+  // No line-ending conversion from settings either (Windows git would otherwise write CRLF for "text" files).
+  '-c', 'core.autocrlf=false', '-c', 'core.eol=lf',
 ]
+
+/**
+ * The tracked files whose bytes on disk are not the bytes git stored for them: each file is hashed the way
+ * git hashes a blob (no conversion of any kind) and compared with its ID in the index. Symlink entries are
+ * included: with core.symlinks=false they are plain files holding the target. Submodule entries have no file.
+ * @param {string} dest     the new repository's folder
+ * @param {string} listing  output of `git ls-files -s -z`
+ * @returns {Promise<string[]>} paths that differ, are missing, or aren't plain files (at most `max`)
+ */
+export async function worktreeDifferences(dest, listing, { max = 5 } = {}) {
+  const bad = []
+  for (const record of listing.split('\0')) {
+    if (!record) continue
+    const m = /^(\d{6}) ([0-9a-f]+) (\d)\t([\s\S]+)$/.exec(record)
+    // Anything this can't read (another hash format, a merge stage) is a difference, never a pass.
+    if (!m || m[2].length !== 40 || m[3] !== '0') { bad.push(m ? m[4] : '(unreadable index entry)'); if (bad.length >= max) break; continue }
+    const [, mode, id, , file] = m
+    if (mode === '160000') continue
+    const full = path.resolve(dest, file)
+    const rel = path.relative(dest, full)
+    let same = false
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      let fh
+      try {
+        fh = await open(full, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+        const st = await fh.stat()
+        if (st.isFile()) {
+          const hash = createHash('sha1').update(`blob ${st.size}\0`)
+          let seen = 0
+          for await (const chunk of fh.createReadStream({ autoClose: false })) { seen += chunk.length; hash.update(chunk) }
+          same = seen === st.size && hash.digest('hex') === id
+        }
+      } catch { /* missing, a real link, unreadable: a difference */ } finally { await fh?.close().catch(() => {}) }
+    }
+    if (!same) { bad.push(file); if (bad.length >= max) break }
+  }
+  return bad
+}
 // The environment every host program starts with: what processes need to run at all, where your own
 // config lives, and your own network setup (proxies, the certificate authorities you trust). Nothing
 // else from your shell is passed on. That drops variables that make git ask some other program for a
@@ -389,6 +433,9 @@ export async function handoff({ target, report, findings, dir, install, runtime,
       await git(['-C', dest, 'update-ref', `refs/remotes/origin/${branch}`, commit])
     } else co = await git(['-C', dest, 'checkout', '--quiet', '--detach', commit, '--'])
     if (co.code !== 0) throw new HandoffError(`checkout failed: ${co.stderr.trim().split('\n').pop()}`)
+    // git can report a file it could not write as asked (an encoding it doesn't know, say) and still exit 0.
+    const complaint = co.stderr.split('\n').find(l => /^(error|fatal):/.test(l))
+    if (complaint) throw new HandoffError(`git reported a problem while writing the files, so nothing was kept: ${complaint.slice(0, 200)}`)
     const [nowCommit, nowTree] = (await git(['-C', dest, 'rev-parse', 'HEAD', 'HEAD^{tree}'])).stdout.trim().split('\n')
     if (nowCommit !== commit || nowTree !== tree) throw new HandoffError('the checked-out files do not match what was scanned')
     // Commit and tree IDs describe what git stored. What landed on disk can still differ on this
@@ -398,8 +445,16 @@ export async function handoff({ target, report, findings, dir, install, runtime,
     if (st.code !== 0 || st.stdout.trim() !== '') {
       throw new HandoffError('on this filesystem the checked-out files differ from what was scanned (usually two paths that only differ by case or by look-alike characters). Nothing was kept.')
     }
-    const links = (await git(['-C', dest, 'ls-files', '-s'])).stdout.split('\n').filter(l => l.startsWith('120000 ')).length
-    out.note(`verified: commit ${commit.slice(0, 12)} and tree ${tree.slice(0, 12)} match the scan, and the files on disk match the commit (written with filters, hooks, LFS and symlinks off)`)
+    // git status trusts git's own idea of "unchanged". This doesn't: the bytes of every file on disk must
+    // hash to the ID stored for it, so a conversion git applied on the way out can't go unnoticed.
+    const index = await git(['-C', dest, 'ls-files', '-s', '-z'])
+    if (index.code !== 0 || index.truncated) throw new HandoffError('could not list the checked-out files to verify them. Nothing was kept.')
+    const differ = await worktreeDifferences(dest, index.stdout)
+    if (differ.length) {
+      throw new HandoffError(`the files written to disk are not byte-for-byte what was scanned (${differ.slice(0, 3).map(f => f.slice(0, 80)).join(', ')}${differ.length > 3 ? ', ...' : ''}). Nothing was kept.`)
+    }
+    const links = index.stdout.split('\0').filter(l => l.startsWith('120000 ')).length
+    out.note(`verified: commit ${commit.slice(0, 12)} and tree ${tree.slice(0, 12)} match the scan, and every file on disk is byte-for-byte the stored one (written with conversions, filters, hooks, LFS and symlinks off)`)
     out.note(onBranch
       ? `This is a one-commit copy of exactly what was scanned, on branch ${branch} (tracking origin/${branch}). Its history and anything newer were not downloaded: \`git pull\` or \`git fetch --unshallow\` would bring in commits git-bouncer has not checked, so run git-bouncer again before you do.`
       : `This is a one-commit copy of exactly what was scanned${target.ref ? ` (${target.ref}, as a detached HEAD)` : ' (detached HEAD)'}. Its history and anything newer were not downloaded: \`git fetch --unshallow origin\` would bring in commits git-bouncer has not checked, so run git-bouncer again before you do.`)
