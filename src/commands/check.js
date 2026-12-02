@@ -110,6 +110,8 @@ async function printPlan(runtime, target, options, stdout) {
  */
 export function runtimeProblems(result) {
   const problems = []
+  // What the runtime itself found wrong with the sandbox (a Codespace whose lockdown no longer held).
+  for (const p of Array.isArray(result?.problems) ? result.problems : []) problems.push(String(p))
   if (result?.timedOut) problems.push('the sandbox ran out of time')
   if (result?.truncated) problems.push('the scanner printed more output than git-bouncer reads')
   if (result?.exitCode !== undefined && result.exitCode !== 0) {
@@ -136,7 +138,17 @@ export async function check(cmd, deps) {
   let runtime = null
   let keep = options.keep
   let halfCloned = null // a destination folder the handoff is still filling in
+  let runComplete = false // the sandbox run ended normally with a whole report
   const cleanup = async () => { if (session && runtime && !keep) { await runtime.destroy(session).catch(e => out.note(clean(String(e?.message ?? e), { max: 300 }))); session = null } }
+  // A runtime can refuse to keep its sandbox (a Codespace after a run that didn't end cleanly): it's then
+  // deleted, even with --keep, and the reason is said if --keep was asked for.
+  const refuseKeep = () => {
+    const why = session && runtime?.keepRefusal ? runtime.keepRefusal(session, { complete: runComplete }) : null
+    if (!why) return false
+    if (keep) out.note(`The Codespace is not kept: ${clean(why, { max: 200 })}.`)
+    keep = false
+    return true
+  }
   let interrupted = false
   const onSignal = async signal => {
     // A second Ctrl-C while the sandbox is being removed must not stop the removal half-way.
@@ -235,11 +247,15 @@ export async function check(cmd, deps) {
     // short or went wrong around it, and that can never be a pass.
     const runProblems = runtimeProblems(result)
     problems.push(...runProblems)
-    const complete = extracted.complete && runProblems.length === 0
+    let complete = extracted.complete && runProblems.length === 0
+    runComplete = complete
     if (report) all.push(...report.findings)
     for (const p of problems) {
       all.push({ id: 'SCAN-INCOMPLETE', severity: 'medium', title: 'The pat-down did not complete', detail: p })
     }
+    // A sandbox its runtime won't keep (a Codespace whose scan didn't end cleanly) goes now, before Snyk or any
+    // question: nothing more is read from it.
+    if (refuseKeep()) await cleanup()
     if (report && report.status === 'error') {
       out.note(`The sandbox could not check this repo: ${clean(report.error)}${report.errorDetail ? ` (${clean(report.errorDetail, { max: 200 })})` : ''}`)
     }
@@ -263,6 +279,15 @@ export async function check(cmd, deps) {
           if (s.note) out.note(s.note)
         }
       }
+    }
+    // Reading from the sandbox can find it no longer trustworthy (a Codespace whose lockdown didn't hold):
+    // that makes the result incomplete, and the sandbox goes now.
+    if (session?.problem && complete) {
+      problems.push(String(session.problem))
+      all.push({ id: 'SCAN-INCOMPLETE', severity: 'medium', title: 'The pat-down did not complete', detail: String(session.problem) })
+      complete = false
+      runComplete = false
+      if (refuseKeep()) await cleanup()
     }
 
     const sandboxFindings = all.filter(f => !id.findings.includes(f))
@@ -304,7 +329,8 @@ export async function check(cmd, deps) {
     }
     if (v.verdict === 'fail' || (v.verdict === 'incomplete' && !(report && report.status === 'ok'))) {
       // A cloud build is already gone when it finishes, and a Codespace left running uses the account's
-      // allowance; only a local sandbox is offered to be kept for looking around (--keep still keeps any).
+      // allowance; only a local sandbox is offered to be kept for looking around (--keep keeps any, except a
+      // Codespace whose run didn't end cleanly: see refuseKeep).
       const del = CLOUD[runtime.name] || runtime.name === 'codespace' ? true : await prompter.confirm('Delete the sandbox and everything in it?', { defaultYes: true, safeAnswer: true })
       if (!del) {
         keep = true
@@ -329,13 +355,14 @@ export async function check(cmd, deps) {
     return v.exitCode
   } finally {
     for (const s of signals) process.removeListener(s, onSignal)
+    refuseKeep() // the handoff may have found the sandbox untrustworthy since
     await cleanup()
     // Said on stderr in --json mode too, so a kept sandbox is never a surprise.
     if (session && keep && runtime) {
       out.note(runtime.name !== 'codespace'
         ? `Sandbox kept: ${session.name}`
         : session.name
-          ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name}). It stops after ten idle minutes and is deleted an hour after that.`
+          ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name}). It is kept as the scanner left it: no sudo, and the Codespace's own credential files closed. It stops after ten idle minutes and is deleted an hour after that.`
           : `A Codespace may have been left behind while it was being created: look for "${session.displayName}" in \`gh codespace list\` and delete it with \`gh codespace delete\`. It is deleted automatically within about an hour and ten minutes.`)
     }
   }
