@@ -268,7 +268,7 @@ test('egressCheck() makes and removes one isolated network, and says when Podman
 test('doctor shows whether the egress allowlist can be set up, and an engine that can\'t isolate the sandbox is not "ready"', async () => {
   const { doctor, describeEgress } = await import('../src/commands/doctor.js')
   assert.match(describeEgress({ ok: true, rootful: false }), /^sandbox network: egress allowlist active \(an isolated network; HTTPS only, through git-bouncer's proxy, to the repo's git host, registry\.npmjs\.org, tuf-repo-cdn\.sigstore\.dev, api\.osv\.dev, nuget\.org\)$/)
-  assert.match(describeEgress({ ok: true, rootful: true }), /Podman runs as root here: services on this machine that listen on all interfaces stay reachable/)
+  assert.match(describeEgress({ ok: true, rootful: true }), /Podman runs as root here, so git-bouncer does not use it/)
   assert.match(describeEgress({ ok: false, reason: 'no luck' }), /NOT available, so scans with this engine stop with an error: no luck/)
   const lines = []
   const out = { line: (s = '') => lines.push(s), c: { bold: s => s, dim: s => s, green: s => s } }
@@ -278,10 +278,31 @@ test('doctor shows whether the egress allowlist can be set up, and an engine tha
   const text = lines.join('\n')
   assert.match(text, /· docker {4}running, but cannot isolate the sandbox \(engine /)
   assert.match(text, /sandbox network: NOT available.*could not create an isolated network/)
-  assert.match(text, /✔ podman {4}ready \(engine /)
-  assert.match(text, /Podman runs as root here/)
-  assert.equal(code, 0)
+  // Podman run as root is not used at all (its bridge address is this machine), and says why.
+  assert.match(text, /· podman {4}podman runs as root here, and then the sandbox could reach services on this machine; use rootless Podman \(the default\) or Docker/)
+  assert.doesNotMatch(text, /✔ podman/)
+  assert.equal(code, 2, 'no engine here can run a protected scan')
   assert.equal(engines.docker.networks.size + engines.podman.networks.size, 0, 'the check leaves no network behind')
+
+  // Rootless Podman is ready.
+  const lines2 = []
+  const out2 = { line: (s = '') => lines2.push(s), c: out.c }
+  const rootless = { docker: fakeEngine({ gateway: () => true }), podman: fakeEngine({ engine: 'podman', rootless: true }) }
+  const code2 = await doctor({ out: out2, version: '1.1.2', has: async () => false, snykReady: async () => false, codespace: () => ({ available: async () => ({ ok: false, reason: 'not here' }) }),
+    container: name => createContainerRuntime(name, { exec: rootless[name].exec, now: () => NOW }) })
+  assert.match(lines2.join('\n'), /✔ podman {4}ready \(engine /)
+  assert.equal(code2, 0)
+})
+
+test('Podman run as root, or Podman that cannot say, is never used to scan', async () => {
+  const rootful = await runtime(fakeEngine({ engine: 'podman', rootless: false }), 'podman').available()
+  assert.equal(rootful.ok, false)
+  assert.match(rootful.reason, /runs as root here/)
+  const unknown = await runtime(fakeEngine({ engine: 'podman', rootless: '' }), 'podman').available()
+  assert.equal(unknown.ok, false)
+  assert.match(unknown.reason, /did not say whether it runs rootless/)
+  assert.equal((await runtime(fakeEngine({ engine: 'podman', rootless: true }), 'podman').available()).ok, true)
+  assert.equal((await runtime(fakeEngine()).available()).ok, true, 'Docker is not asked')
 })
 
 test('an interrupt while the sandbox is being set up waits for the engine command in flight, then removes everything', async () => {

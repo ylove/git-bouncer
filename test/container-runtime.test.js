@@ -19,6 +19,7 @@ function engine({ id = null, created = null, buildFails = false, version = '28.0
   const exec = async (cmd, args) => {
     calls.push(args)
     if (args[0] === 'version') return { code: 0, stdout: `${version}\n`, stderr: '' }
+    if (args[0] === 'info') return { code: 0, stdout: 'true\n', stderr: '' } // rootless Podman
     if (args[0] === 'image' && args[1] === 'inspect') return state.id ? { code: 0, stdout: `${state.id}\t${state.created}\n`, stderr: '' } : { code: 1, stdout: '', stderr: 'No such image' }
     if (args[0] === 'build') {
       if (buildFails) return { code: 1, stdout: '', stderr: 'network unreachable' }

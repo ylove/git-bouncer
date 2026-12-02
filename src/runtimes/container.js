@@ -242,7 +242,21 @@ export function createContainerRuntime(engine, { exec = run, onLog = () => {}, r
 
     async available() {
       const r = await cli(['version', '--format', '{{.Server.Version}}'], { timeoutMs: 15_000 })
-      if (r.code === 0 && r.stdout.trim()) return { ok: true, version: r.stdout.trim().slice(0, 40) }
+      if (r.code === 0 && r.stdout.trim()) {
+        // Podman run as root gives every network's bridge an address on this machine and doesn't filter traffic
+        // to it, so the sandbox could reach this machine's own services (THREAT_MODEL.md, "Network egress").
+        // Only rootless Podman is used; when Podman can't say which it is, it isn't used either.
+        if (engine === 'podman') {
+          const info = await cli(['info', '--format', '{{.Host.Security.Rootless}}'], { timeoutMs: 30_000 })
+          const rootless = info.code === 0 ? info.stdout.trim() : ''
+          if (rootless !== 'true') {
+            return { ok: false, reason: rootless === 'false'
+              ? 'podman runs as root here, and then the sandbox could reach services on this machine; use rootless Podman (the default) or Docker'
+              : 'podman did not say whether it runs rootless, so it is not used (git-bouncer only uses rootless Podman)' }
+          }
+        }
+        return { ok: true, version: r.stdout.trim().slice(0, 40) }
+      }
       if (r.error && r.error.code === 'ENOENT') return { ok: false, reason: `${engine} is not installed` }
       return { ok: false, reason: engine === 'podman'
         ? 'podman is installed but not running (try: podman machine start)'

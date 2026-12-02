@@ -13,6 +13,7 @@ A security release. Upgrade with `npm install -g git-bouncer@1.1.2`; the sandbox
 
 ### Changed behavior
 
+- **Podman run as root is not used.** Under rootful Podman the sandbox could reach services on this machine through its network's gateway, so git-bouncer only uses rootless Podman (the default) or Docker, and says why when it skips Podman.
 - A scan stops with an error (exit 2) when the engine can't make an isolated network or start the proxy; it never falls back to the default network. On Docker this needs Docker 28, or an older Docker that supports `inhibit_ipv4`. `bouncer doctor` shows whether it works, and says when Podman runs as root (then services on the machine itself stay reachable from the sandbox).
 - The CLI prints what the proxy refused. A dependency that a registry package pulls from another server is refused, so the sandbox install fails and the result is incomplete.
 - A kept sandbox (`--keep`) has no network: the proxy is removed when the scanner finishes. Remove a kept sandbox with `docker rm -f <name>`, then `docker network rm <name>-net` (git-bouncer prints both).

@@ -20,7 +20,7 @@ export function describeEgress(check) {
   if (!check?.ok) return `sandbox network: NOT available, so scans with this engine stop with an error: ${check?.reason ?? 'unknown'}`
   const hosts = EGRESS_HOSTS.filter(h => !h.startsWith('*.')).join(', ')
   return `sandbox network: egress allowlist active (an isolated network; HTTPS only, through git-bouncer's proxy, to the repo's git host, ${hosts})` +
-    (check.rootful ? '. Podman runs as root here: services on this machine that listen on all interfaces stay reachable from the sandbox at its network\'s gateway address; rootless Podman or Docker closes that' : '')
+    (check.rootful ? '. Podman runs as root here, so git-bouncer does not use it: services on this machine would be reachable from the sandbox. Use rootless Podman or Docker' : '')
 }
 
 export async function doctor({ out, codespace = () => createCodespaceRuntime(), version, container = engine => createContainerRuntime(engine), has: hasTool = has, snykReady: snykSignedIn = snykReady }) {
