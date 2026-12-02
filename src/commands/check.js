@@ -49,6 +49,9 @@ function describePublisher(facts) {
 
 const CLOUD = { gcp: createGcpRuntime, aws: createAwsRuntime }
 
+/** How to remove a kept sandbox (and, locally, its network). */
+const removeHint = (runtime, session) => (runtime.removeCommand ? runtime.removeCommand(session) : `${runtime.name} rm -f ${session.name}`)
+
 async function pickRuntime(options, deps) {
   if (deps.runtime) return { runtime: deps.runtime, reasons: [] }
   const explicit = options.runtime
@@ -228,6 +231,12 @@ export async function check(cmd, deps) {
       return EXIT.ERROR
     }
     session = result.session
+    // What the egress proxy refused (local runtime): something in the sandbox tried to go somewhere other
+    // than the hosts the checks need. Any check that needed it reports its own gap; this says where.
+    if (result.egress?.refused?.length) {
+      const shown = [...new Set(result.egress.refused.map(r => `${r.reason} ${r.target}`))].slice(0, 5)
+      out.note(clean(`The sandbox's network allowlist refused ${result.egress.refused.length}${result.egress.limited ? '+' : ''} connection(s): ${shown.join(', ')}`, { max: 400 }))
+    }
     const extracted = extractReport(result.reportText, nonce)
     const { report, problems } = extracted
     // A report is only the whole story when the run that printed it also ended normally. The scanner
@@ -308,7 +317,7 @@ export async function check(cmd, deps) {
       const del = CLOUD[runtime.name] || runtime.name === 'codespace' ? true : await prompter.confirm('Delete the sandbox and everything in it?', { defaultYes: true, safeAnswer: true })
       if (!del) {
         keep = true
-        out.note(`Kept for up to an hour. Look around with: ${runtime.name} exec -it ${session.name} sh   (then: ${runtime.name} rm -f ${session.name})`)
+        out.note(`Kept for up to an hour, with no network. Look around with: ${runtime.name} exec -it ${session.name} sh   (then: ${removeHint(runtime, session)})`)
       }
       return v.exitCode
     }
@@ -333,7 +342,7 @@ export async function check(cmd, deps) {
     // Said on stderr in --json mode too, so a kept sandbox is never a surprise.
     if (session && keep && runtime) {
       out.note(runtime.name !== 'codespace'
-        ? `Sandbox kept: ${session.name}`
+        ? `Sandbox kept: ${session.name}${session.network ? ` (remove it with: ${removeHint(runtime, session)})` : ''}`
         : session.name
           ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name}). It stops after ten idle minutes and is deleted an hour after that.`
           : `A Codespace may have been left behind while it was being created: look for "${session.displayName}" in \`gh codespace list\` and delete it with \`gh codespace delete\`. It is deleted automatically within about an hour and ten minutes.`)

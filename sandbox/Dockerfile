@@ -50,6 +50,8 @@ RUN apt-get update \
 COPY --from=fetch /osv-scanner /usr/local/bin/osv-scanner
 COPY osv-scanner.toml /opt/bouncer/osv-scanner.toml
 COPY scanner/ /opt/bouncer/scanner/
+# The egress proxy runs from this same image, in a second container next to the sandbox (src/runtimes/container.js).
+COPY proxy/ /opt/bouncer/proxy/
 ENV HOME=/tmp NPM_CONFIG_UPDATE_NOTIFIER=false NODE_ENV=production
 USER 10001:10001
 WORKDIR /work

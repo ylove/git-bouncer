@@ -1,6 +1,6 @@
 // `bouncer doctor`: what can git-bouncer use on this machine?
 
-import { createContainerRuntime, IMAGE_MAX_AGE_DAYS } from '../runtimes/container.js'
+import { createContainerRuntime, IMAGE_MAX_AGE_DAYS, EGRESS_HOSTS } from '../runtimes/container.js'
 import { createCodespaceRuntime } from '../runtimes/codespace.js'
 import { has } from '../proc.js'
 import { snykReady } from '../snyk.js'
@@ -15,18 +15,30 @@ export function describeImage(info) {
   return `sandbox image ${info.tag}: ID ${id}, ${built}${info.stale ? `; older than ${IMAGE_MAX_AGE_DAYS} days, so the next check builds it again` : ''}`
 }
 
+/** One line about the sandbox's network: whether this engine can make the isolated network the egress allowlist needs. */
+export function describeEgress(check) {
+  if (!check?.ok) return `sandbox network: NOT available, so scans with this engine stop with an error: ${check?.reason ?? 'unknown'}`
+  const hosts = EGRESS_HOSTS.filter(h => !h.startsWith('*.')).join(', ')
+  return `sandbox network: egress allowlist active (an isolated network; HTTPS only, through git-bouncer's proxy, to the repo's git host, ${hosts})` +
+    (check.rootful ? '. Podman runs as root here: services on this machine that listen on all interfaces stay reachable from the sandbox at its network\'s gateway address; rootless Podman or Docker closes that' : '')
+}
+
 export async function doctor({ out, codespace = () => createCodespaceRuntime(), version, container = engine => createContainerRuntime(engine), has: hasTool = has, snykReady: snykSignedIn = snykReady }) {
   out.line(out.c.bold('Sandbox runtimes'))
   let any = false
   for (const engine of ['docker', 'podman']) {
     const rt = container(engine)
     const a = await rt.available()
-    any ||= a.ok
-    out.line(`  ${a.ok ? out.c.green('✔') : out.c.dim('·')} ${engine.padEnd(9)} ${a.ok ? `ready (engine ${a.version})` : a.reason}`)
+    // The sandbox only runs on an isolated network (src/runtimes/container.js): an engine that can't make one can't scan.
+    const egress = a.ok && rt.egressCheck ? await rt.egressCheck().catch(e => ({ ok: false, reason: String(e?.message ?? e) })) : null
+    const ready = a.ok && egress?.ok !== false
+    any ||= ready
+    out.line(`  ${ready ? out.c.green('✔') : out.c.dim('·')} ${engine.padEnd(9)} ${a.ok ? `${ready ? 'ready' : 'running, but cannot isolate the sandbox'} (engine ${a.version})` : a.reason}`)
     if (a.ok && version && rt.imageInfo) {
       const info = await rt.imageInfo(version).catch(() => null)
       if (info) out.line(`    ${out.c.dim(describeImage(info))}`)
     }
+    if (egress) out.line(`    ${out.c.dim(describeEgress(egress))}`)
   }
   // A GitHub Codespace is the fallback when there's no local engine: offered only with a yes, because it
   // uses your account's Codespaces allowance.
