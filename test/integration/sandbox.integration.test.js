@@ -164,7 +164,7 @@ test('egress: the sandbox reaches nothing but its proxy, and the proxy only the 
     const lan = Object.values(os.networkInterfaces()).flat().filter(i => i && !i.internal && i.family === 'IPv4').map(i => i.address)
     const githubIp = (await dnsLookup('github.com', { family: 4 })).address
     // The default network's gateway (the engine host), and the first address of the sandbox's own network
-    // (where a gateway would be: Docker's isolated network has none, Podman's has one).
+    // (where a gateway would be: Docker's isolated network has none; Podman may list one or not).
     const netInfo = async (net, docker, podman) => (await run(engine, ['network', 'inspect', '--format', engine === 'podman' ? podman : docker, net])).stdout.trim()
     const bridgeGateway = await netInfo(engine === 'podman' ? 'podman' : 'bridge', '{{range .IPAM.Config}}{{.Gateway}}{{end}}', '{{range .Subnets}}{{.Gateway}}{{end}}')
     // From the subnet on both engines: Podman shows no gateway (`<nil>`) for an internal network.
