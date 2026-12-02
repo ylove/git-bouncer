@@ -72,8 +72,15 @@ test('the first build still fails loudly, and a missing image is built without -
 
 test('scan() reports scanner output that was cut off, so the result can never be a pass', async () => {
   for (const truncated of [true, false]) {
-    const exec = async (cmd, args) => (args[0] === 'exec' ? { code: 0, stdout: 'report', stderr: '', timedOut: false, truncated } : { code: 0, stdout: '', stderr: '' })
-    const r = await createContainerRuntime('docker', { exec }).scan({ url: 'https://github.com/a/b.git', nonce: '0'.repeat(32), image: ID })
+    // Just enough of an engine for the sandbox's network and proxy to come up (test/egress-runtime.test.js has the rest).
+    const exec = async (cmd, args) => {
+      if (args[0] === 'network' && args[1] === 'inspect') return { code: 0, stdout: 'true false [{"Subnet":"172.23.0.0/16"}]\n', stderr: '' }
+      if (args[0] === 'inspect') return { code: 0, stdout: JSON.stringify({ [args.at(-1).replace(/-proxy$/, '-net')]: { IPAddress: '172.23.0.2' } }), stderr: '' }
+      if (args[0] === 'exec' && args.includes('/tmp/egress.log')) return { code: 0, stdout: 'git-bouncer-proxy listening 3128\n', stderr: '' }
+      if (args[0] === 'exec') return { code: 0, stdout: 'report', stderr: '', timedOut: false, truncated }
+      return { code: 0, stdout: '', stderr: '' }
+    }
+    const r = await createContainerRuntime('docker', { exec, pollMs: 1 }).scan({ url: 'https://github.com/a/b.git', nonce: '0'.repeat(32), image: ID })
     assert.equal(r.truncated, truncated)
   }
 })
