@@ -26,6 +26,7 @@ import { PROXY_PORT, REFUSALS } from '../../sandbox/proxy/proxy.js'
 
 export const SANDBOX_DIR = fileURLToPath(new URL('../../sandbox/', import.meta.url))
 export const LABEL = 'dev.git-bouncer.sandbox=1'
+
 /** Hardening shared by the sandbox and its egress proxy (see the top of this file). */
 const HARDENING = Object.freeze([
   '--init',
@@ -119,6 +120,7 @@ export function proxyRunArgs({ name, image, allow, engine = 'docker' }) {
     '--log-driver', 'none', '--pull=never',
     image, 'node', '/opt/bouncer/proxy/proxy.js', '--port', String(PROXY_PORT), '--log', PROXY_LOG, ...allow.flatMap(h => ['--allow', h])]
 }
+
 /** The proxy's log: hosts it tunnelled to, and refusals as {reason, target} (target sanitized by the proxy). */
 export function parseEgressLog(text) {
   const out = { ready: false, allowed: [], refused: [], limited: false }
