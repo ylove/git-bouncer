@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- **Egress allowlist for the sandbox** (#21). With Docker or Podman, the sandbox now runs on its own internal network with no route out, and its only way online is an egress proxy in a second locked-down container. The proxy tunnels HTTPS only, to the repo's git host, `registry.npmjs.org`, `tuf-repo-cdn.sigstore.dev`, `api.osv.dev` and nuget.org, and refuses any name that resolves to a private, loopback, link-local or otherwise local address. Before, the sandbox could reach services on your machine (including ones bound to 127.0.0.1, on Docker Desktop), other containers, your local network and a cloud metadata server. The sandbox gets no DNS. See THREAT_MODEL.md, T11.
+
+### Changed behavior
+
+- A scan stops with an error (exit 2) when the engine can't make an isolated network or start the proxy; it never falls back to the default network. On Docker this needs Docker 28, or an older Docker that supports `inhibit_ipv4`. `bouncer doctor` shows whether it works, and says when Podman runs as root (then services on the machine itself stay reachable from the sandbox).
+- The CLI prints what the proxy refused. A dependency that a registry package pulls from another server is refused, so the sandbox install fails and the result is incomplete.
+- A kept sandbox (`--keep`) has no network: the proxy is removed when the scanner finishes. Remove a kept sandbox with `docker rm -f <name>`, then `docker network rm <name>-net` (git-bouncer prints both).
+- The stale-sandbox sweep also removes leftover proxies and networks.
+- The Codespaces and cloud runtimes are unchanged: they have no egress allowlist (docs/codespaces.md, docs/cloud.md).
+
 ## 1.1.1
 
 A security release. Upgrade with `npm install -g git-bouncer@1.1.1`; the sandbox image is rebuilt automatically. 1.1.0 was tagged but never published to npm: a full audit of the repository, started after reports from [@ChiefGyk3D](https://github.com/ChiefGyk3D) (#36, #37, #38, #39), found problems that had to be fixed first. Everything listed under 1.1.0 below is in this release. Several of these fixes also apply to 1.0.1, so 1.0.1 users should upgrade.
