@@ -11,8 +11,9 @@
 // afterwards. Codespaces left behind by a crashed or interrupted run are swept on the next run.
 //
 // Unlike the local runtimes, the scanner runs directly in the throwaway VM, not inside the hardened
-// container. Nothing from the scanned repo is executed there either; THREAT_MODEL.md (T9) says what that
-// VM holds and how it is kept from the scanner.
+// container. Nothing from the scanned repo is executed there either. The VM holds the Codespace's own GitHub
+// token, so before the scanner runs, setup locks it away and takes sudo away (lockdownScript), and that is
+// checked again after the scan and before anything is read back. THREAT_MODEL.md (T9) has the details.
 //
 // Cost: it uses your account's Codespaces allowance (personal accounts get a free monthly quota).
 
@@ -70,6 +71,94 @@ export async function scannerCopyScript(scannerDir) {
   return `${lines.join('\n')}\n`
 }
 
+// The Codespace's own credentials (THREAT_MODEL T9). Codespaces gives every Codespace a GitHub token for the
+// repo it was created from, and writes it, with any Codespaces secrets the user granted that repo, into files
+// under CODESPACES_DIR that the Codespace's default user can read (and has passwordless sudo to read anyway).
+// For someone who can't push to that repo, the token can also have GitHub create (or link) a fork of it under
+// their account, with write access to that fork. So before the scanner runs, setup empties those files, gives
+// /workspaces (the Codespace's config and the dev container files a rebuild reads) to root read-only, closes
+// CODESPACES_DIR (the agent's socket included), takes sudo away, and then checks all of it.
+export const CODESPACES_DIR = '/workspaces/.codespaces'
+export const TOKEN_FILES = Object.freeze(['shared/.env', 'shared/.env-secrets', 'shared/.user-secrets.json', 'shared/user-secrets-envs.json', '.persistedshare/.docker/config.json'])
+/** Exit code of a setup or check whose lockdown is not in place. */
+export const LOCKDOWN_FAILED = 97
+export const LOCKDOWN_OK = 'BOUNCER-LOCKDOWN-OK'
+export const LOCKDOWN_LOST = 'the Codespace\'s own GitHub token or sudo was no longer locked away from the scanner'
+
+/**
+ * Finds the files under `root` that this process can read and that hold a GitHub token, as written or
+ * base64-encoded (a Docker config stores it that way). mode 'empty' also empties them. In mode 'check' a
+ * readable file that is too large to read counts as holding one. It runs inside the Codespace as `node -e`
+ * (sweepJs), so it is self-contained: no imports, nothing from this module.
+ * @param {'check'|'empty'} mode
+ * @param {string} root
+ * @returns {string[]} the files found
+ */
+export function tokenSweep(mode, root) {
+  const fs = process.getBuiltinModule('node:fs')
+  const path = process.getBuiltinModule('node:path')
+  const TOKEN = /gh[oprsu]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}/
+  const holdsToken = text => TOKEN.test(text) || [...text.matchAll(/[A-Za-z0-9+/]{28,}={0,2}/g)].some(m => TOKEN.test(Buffer.from(m[0], 'base64').toString('latin1')))
+  const found = []
+  const walk = dir => {
+    let entries
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const e of entries) {
+      const f = path.join(dir, e.name)
+      if (e.isDirectory()) { walk(f); continue }
+      if (!e.isFile()) continue // symlinks are not followed
+      let fd
+      try { fd = fs.openSync(f, 'r') } catch { continue } // not readable here: nothing to find
+      try {
+        if (fs.fstatSync(fd).size > 64 * 1024 * 1024) { if (mode === 'check') found.push(f); continue }
+        if (holdsToken(fs.readFileSync(fd).toString('latin1'))) found.push(f)
+      } catch { if (mode === 'check') found.push(f) } finally { fs.closeSync(fd) }
+    }
+  }
+  walk(root)
+  if (mode === 'empty') for (const f of found) fs.truncateSync(f)
+  return found
+}
+
+/** tokenSweep as a `node -e` program: `empty` prints how many files it emptied; `check` exits 3 if it found any. */
+export const sweepJs = () => `const found = (${tokenSweep})(process.argv[1], process.argv[2]); if (process.argv[1] === 'empty') console.log('emptied ' + found.length); else if (found.length) { console.error('readable files holding a GitHub token: ' + found.length); process.exit(3) }`
+
+/**
+ * Checks, as the scanner's user, that the lockdown is in place: sudo doesn't work, no file under `root` it can
+ * read holds a GitHub token, and the credential files are unreadable or empty. Exits LOCKDOWN_FAILED otherwise,
+ * and prints LOCKDOWN_OK when all is well. Run at the end of setup, after the scan and before every readFile.
+ */
+export function lockCheckScript({ root = CODESPACES_DIR } = {}) {
+  const fail = why => `{ echo ${shQuote(`git-bouncer: ${why}`)} >&2; exit ${LOCKDOWN_FAILED}; }`
+  return [
+    `if sudo -n true 2>/dev/null; then ${fail('sudo still works in the Codespace')}; fi`,
+    `if ! env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 node -e ${shQuote(sweepJs())} check ${shQuote(root)}; then ${fail('a GitHub token in the Codespace is readable by the scanner')}; fi`,
+    `for f in ${TOKEN_FILES.map(f => shQuote(`${root}/${f}`)).join(' ')}; do`,
+    `  if [ -r "$f" ] && [ -s "$f" ]; then ${fail('a Codespace credential file is readable by the scanner')}; fi`,
+    'done',
+    `echo ${LOCKDOWN_OK}`,
+  ].join('\n')
+}
+
+/**
+ * The lockdown, run by the Codespace's default user while it still has sudo (nothing from the scanned repo has
+ * run yet): everything that needs root first, taking sudo away last, then the check.
+ */
+export function lockdownScript({ root = CODESPACES_DIR } = {}) {
+  return [
+    `for f in ${TOKEN_FILES.map(f => shQuote(`${root}/${f}`)).join(' ')}; do`,
+    '  if sudo -n test -e "$f"; then sudo -n truncate -s 0 -- "$f"; fi',
+    'done',
+    `sudo -n "$(command -v node)" -e ${shQuote(sweepJs())} empty ${shQuote(root)} >/dev/null`,
+    'sudo -n chown -R root:root /workspaces',
+    'sudo -n chmod -R go-w /workspaces',
+    `sudo -n chmod 0700 ${shQuote(root)}`,
+    // sudo loses its setuid bit, so no sudoers rule (a file, a group) can still give anyone root.
+    'sudo -n chmod 0755 "$(command -v sudo)"',
+    lockCheckScript({ root }),
+  ].join('\n')
+}
+
 /** Commands run inside the Codespace. All constants, except the quoted, already-validated scan inputs. */
 export function setupScript() {
   return [
@@ -84,6 +173,7 @@ export function setupScript() {
     'echo "$s  $HOME/bouncer/osv-scanner" | sha256sum -c - >/dev/null',
     'chmod 0755 "$HOME/bouncer/osv-scanner"',
     ': > "$HOME/bouncer/osv-scanner.toml"',
+    lockdownScript(),
   ].join('\n')
 }
 
@@ -154,6 +244,11 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
     return exec(ghBin, pinned.args, { timeoutMs: 10 * 60_000, env: pinned.env, ...o })
   }
   const ssh = (name, command, o) => gh(['codespace', 'ssh', '--codespace', name, '--', ...SSH_OPTIONS, command], o)
+  /** Whether the lockdown (lockCheckScript) still holds in that Codespace. */
+  const lockdownHolds = async name => {
+    const r = await ssh(name, lockCheckScript(), { timeoutMs: 2 * 60_000 })
+    return r.code === 0 && r.stdout.split('\n').some(l => l.trim() === LOCKDOWN_OK)
+  }
   /** The commit the branch points at now (a Codespace is created from the branch head). */
   const headSha = async () => {
     const r = await gh(['api', `repos/${SANDBOX_REPO}/commits/${encodeURIComponent(branch)}`, '--jq', '.sha'], { timeoutMs: 30_000 })
@@ -264,35 +359,53 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
       let created = await gh(createArgs({ branch, displayName: session.displayName }))
       if (created.code !== 0 && /machine/i.test(created.stderr)) created = await gh(createArgs({ branch, machine: null, displayName: session.displayName }))
       const name = created.stdout.trim().split('\n').find(l => /^[A-Za-z0-9-]{1,90}$/.test(l.trim()))?.trim() ?? await findByDisplayName(session.displayName)
+      // Every way this fails deletes the Codespace, even with --keep: a Codespace whose setup or scan did not
+      // finish may not be locked down, and nobody should look around in it.
       if (created.code !== 0 || !name) {
-        const e = new Error(`could not create a Codespace: ${created.stderr.trim().split('\n').pop() || 'unknown error'}`)
-        e.session = session
-        throw e
+        throw Object.assign(new Error(`could not create a Codespace: ${created.stderr.trim().split('\n').pop() || 'unknown error'}`), { session, discardSandbox: true })
       }
       session.name = name
       try {
         if (await headSha().catch(() => null) !== checked) {
-          // Deleted even with --keep: nobody should look around in a VM built from a config that wasn't checked.
-          throw Object.assign(new Error(`git-bouncer's sandbox config (${SANDBOX_REPO}, branch ${branch}) changed while the Codespace was being created, so it was not used. Run the check again.`), { discardSandbox: true })
+          throw new Error(`git-bouncer's sandbox config (${SANDBOX_REPO}, branch ${branch}) changed while the Codespace was being created, so it was not used. Run the check again.`)
         }
         await waitUntilAvailable(name)
         const setup = await ssh(name, setupScript(), { timeoutMs: 5 * 60_000 })
+        if (setup.code === LOCKDOWN_FAILED) throw new Error(`could not lock the Codespace's own GitHub token and sudo away from the scanner (${clip(setup.stderr).replace(/^git-bouncer: /, '')}), so nothing was scanned in it`)
         if (setup.code !== 0) throw new Error(`could not prepare the Codespace: ${setup.stderr.trim().split('\n').pop()}`)
         const cp = await ssh(name, 'sh -s', { timeoutMs: 5 * 60_000, input: await scannerCopyScript(path.join(SANDBOX_DIR, 'scanner')) })
         if (cp.code !== 0) throw new Error(`could not copy the scanner into the Codespace: ${cp.stderr.trim().split('\n').pop()}`)
         const r = await ssh(name, scanCommand({ url, ref }), { timeoutMs: 30 * 60_000, input: `${nonce}\n`, onStderr: s => onLog(s.trimEnd()) })
-        return { reportText: r.stdout, exitCode: r.code, timedOut: r.timedOut, truncated: r.truncated === true, session }
+        // The lockdown must still be in place once the scanner has run; if not, the run can't be trusted.
+        const problems = []
+        if (!await lockdownHolds(name)) { session.problem = LOCKDOWN_LOST; problems.push(LOCKDOWN_LOST) }
+        return { reportText: r.stdout, exitCode: r.code, timedOut: r.timedOut, truncated: r.truncated === true, session, problems }
       } catch (e) {
-        e.session = session
-        throw e
+        throw Object.assign(e, { session, discardSandbox: true })
       }
     },
 
+    /**
+     * A file from the scanned clone. Only while the lockdown still holds (re-checked first, every time): once it
+     * doesn't, nothing more is read and the session is marked, which makes the result incomplete.
+     */
     async readFile(session, relPath, maxBytes = 50 * 1024 * 1024) {
       if (!/^[A-Za-z0-9._-]+$/.test(relPath)) throw new Error('readFile only reads plain file names in the repo root')
-      if (!session?.name) return null
+      if (!session?.name || session.problem) return null
+      if (!await lockdownHolds(session.name)) { session.problem = LOCKDOWN_LOST; return null }
       const r = await ssh(session.name, `cat -- "$HOME/bouncer/work/repo/"${shQuote(relPath)}`, { timeoutMs: 2 * 60_000, maxStdout: maxBytes })
       return r.code === 0 && !r.truncated ? r.stdout : null
+    },
+
+    /**
+     * A Codespace is deleted as soon as its scan did not end normally (before any question is asked), and is
+     * kept with --keep only after a clean run with the lockdown still in place.
+     * @returns {string|null} why it must not be kept, or null
+     */
+    keepRefusal(session, { complete }) {
+      if (session?.problem) return session.problem
+      if (!complete) return 'the scan in it did not end normally'
+      return null
     },
 
     async destroy(session) {

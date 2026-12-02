@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { shQuote, scanCommand, setupScript, createArgs, createCodespaceRuntime, OSV, DEVCONTAINER, DEVCONTAINER_SHA256, SSH_OPTIONS, validBranch, scannerCopyScript } from '../src/runtimes/codespace.js'
+import { shQuote, scanCommand, setupScript, createArgs, createCodespaceRuntime, OSV, DEVCONTAINER, DEVCONTAINER_SHA256, SSH_OPTIONS, validBranch, scannerCopyScript,
+  CODESPACES_DIR, TOKEN_FILES, LOCKDOWN_FAILED, LOCKDOWN_OK, LOCKDOWN_LOST, tokenSweep, sweepJs, lockCheckScript, lockdownScript } from '../src/runtimes/codespace.js'
 
 // The real sandbox config as committed (a Windows checkout may have turned its LFs into CRLFs; GitHub serves
 // the committed bytes), and as GitHub's contents API returns it (base64, wrapped).
@@ -295,4 +296,205 @@ test('when GitHub does not say whether you can push to git-bouncer, the Codespac
     assert.equal(a.ok, false, JSON.stringify(answer))
     assert.match(a.reason, /could not check your access/)
   }
+})
+
+// --- The lockdown: the Codespace's own GitHub token, secrets and sudo are kept from the scanner (THREAT_MODEL T9) ---
+
+// Built at run time, so no token-shaped string is ever in the source.
+const fakeToken = () => ['gh', 'u_', 'Q'.repeat(36)].join('')
+
+test('setup locks the Codespace\'s own credentials away as its last steps, and takes sudo away last of all', () => {
+  const s = setupScript()
+  const at = needle => { const i = s.indexOf(needle); assert.ok(i >= 0, `missing: ${needle}`); return i }
+  const order = [
+    at('sha256sum -c'),
+    at(`for f in ${TOKEN_FILES.map(f => shQuote(`${CODESPACES_DIR}/${f}`)).join(' ')}; do`),
+    at('sudo -n truncate -s 0 -- "$f"'),
+    at(`sudo -n "$(command -v node)" -e ${shQuote(sweepJs())} empty ${shQuote(CODESPACES_DIR)} >/dev/null`),
+    at('sudo -n chown -R root:root /workspaces'),
+    at('sudo -n chmod -R go-w /workspaces'),
+    at(`sudo -n chmod 0700 ${shQuote(CODESPACES_DIR)}`),
+    at('sudo -n chmod 0755 "$(command -v sudo)"'),
+    at('if sudo -n true 2>/dev/null; then'),
+    at(`echo ${LOCKDOWN_OK}`),
+  ]
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'in this order')
+  assert.ok(s.startsWith('set -eu\n'), 'any failed step stops the setup')
+  assert.ok(s.endsWith(lockCheckScript()), 'and the check of all of it comes last')
+  // After sudo loses its setuid bit, sudo appears only in the check that it no longer works.
+  const after = s.slice(s.indexOf('sudo -n chmod 0755 "$(command -v sudo)"')).split('\n').slice(1)
+  assert.deepEqual(after.filter(l => /sudo/.test(l)), ['if sudo -n true 2>/dev/null; then { echo \'git-bouncer: sudo still works in the Codespace\' >&2; exit 97; }; fi'])
+  for (const f of ['shared/.env', 'shared/.env-secrets', 'shared/.user-secrets.json', 'shared/user-secrets-envs.json', '.persistedshare/.docker/config.json']) assert.ok(TOKEN_FILES.includes(f), f)
+  assert.equal(LOCKDOWN_FAILED, 97)
+})
+
+test('the setup and check scripts are valid shell, and every path in them is quoted', () => {
+  if (process.platform === 'win32') return
+  for (const sh of ['sh', 'bash', 'zsh']) {
+    try { execFileSync('sh', ['-c', `command -v ${sh}`], { stdio: 'ignore' }) } catch { continue }
+    execFileSync(sh, ['-n', '-c', setupScript()])
+    execFileSync(sh, ['-n', '-c', lockCheckScript()])
+  }
+  // A root with spaces and quotes stays one word everywhere it appears.
+  const odd = "/tmp/a b/it's"
+  const text = lockdownScript({ root: odd })
+  assert.ok(!text.includes(` ${odd}`) && !text.includes(`${odd}/shared`), 'never unquoted')
+  assert.ok(text.includes(shQuote(odd)) && text.includes(shQuote(`${odd}/shared/.env`)))
+})
+
+/** Runs lockCheckScript against a fake Codespaces folder, with a fake sudo that works or doesn't. */
+async function runCheck({ sudoWorks = false, files = {}, unreadable = [] } = {}) {
+  const { mkdtemp, mkdir, writeFile, chmod, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const p = (await import('node:path')).default
+  const { spawnSync } = await import('node:child_process')
+  const base = await mkdtemp(p.join(tmpdir(), 'bouncer-lock-'))
+  const root = p.join(base, 'codespaces dir')
+  const bin = p.join(base, 'bin')
+  try {
+    await mkdir(bin, { recursive: true })
+    await writeFile(p.join(bin, 'sudo'), `#!/bin/sh\nexit ${sudoWorks ? 0 : 1}\n`, { mode: 0o755 })
+    for (const f of TOKEN_FILES) { await mkdir(p.dirname(p.join(root, f)), { recursive: true }); await writeFile(p.join(root, f), '') }
+    for (const [f, text] of Object.entries(files)) { await mkdir(p.dirname(p.join(root, f)), { recursive: true }); await writeFile(p.join(root, f), text) }
+    for (const f of unreadable) await chmod(p.join(root, f), 0o000)
+    const r = spawnSync('sh', ['-c', lockCheckScript({ root })], { encoding: 'utf8', env: { PATH: `${bin}:${p.dirname(process.execPath)}:/usr/bin:/bin`, HOME: base } })
+    return { code: r.status, stdout: r.stdout, stderr: r.stderr }
+  } finally { await rm(base, { recursive: true, force: true }) }
+}
+
+test('the lockdown check passes only when sudo is gone and the scanner can read no token', async () => {
+  if (process.platform === 'win32') return
+  const ok = await runCheck()
+  assert.equal(ok.code, 0, ok.stderr)
+  assert.match(ok.stdout, new RegExp(`^${LOCKDOWN_OK}$`, 'm'))
+
+  const sudo = await runCheck({ sudoWorks: true })
+  assert.equal(sudo.code, LOCKDOWN_FAILED)
+  assert.match(sudo.stderr, /sudo still works/)
+  assert.doesNotMatch(sudo.stdout, new RegExp(LOCKDOWN_OK))
+
+  // A token anywhere under the folder, not only in the known files.
+  const anywhere = await runCheck({ files: { 'shared/new-place.json': `{"t":"${fakeToken()}"}` } })
+  assert.equal(anywhere.code, LOCKDOWN_FAILED)
+  assert.match(anywhere.stderr, /GitHub token in the Codespace is readable/)
+
+  // Base64-encoded, the way a Docker config stores it.
+  const docker = await runCheck({ files: { '.persistedshare/.docker/config.json': JSON.stringify({ auths: { 'ghcr.io': { auth: Buffer.from(`someone:${fakeToken()}`).toString('base64') } } }) } })
+  assert.equal(docker.code, LOCKDOWN_FAILED)
+
+  // A known credential file that isn't empty fails even without a GitHub token in it (Codespaces secrets).
+  const secret = await runCheck({ files: { 'shared/.env-secrets': 'MY_SECRET=c2VjcmV0\n' } })
+  assert.equal(secret.code, LOCKDOWN_FAILED)
+  assert.match(secret.stderr, /credential file is readable/)
+
+  // A file the scanner can't read is out of its reach (root can read anything, so not testable as root).
+  if (process.getuid?.() !== 0) {
+    const closed = await runCheck({ files: { 'shared/.env': `GITHUB_TOKEN=${fakeToken()}\n` }, unreadable: ['shared/.env'] })
+    assert.equal(closed.code, 0, closed.stderr)
+  }
+})
+
+test('the token sweep finds tokens as written and base64-encoded, empties only those files, and never follows a symlink', async () => {
+  const { mkdtemp, mkdir, writeFile, readFile: rf, symlink, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const p = (await import('node:path')).default
+  const base = await mkdtemp(p.join(tmpdir(), 'bouncer-sweep-'))
+  const root = p.join(base, 'root')
+  const tok = fakeToken()
+  const pat = ['github', 'pat', `11AAAAAAA0${'x'.repeat(30)}`].join('_')
+  try {
+    await mkdir(p.join(root, 'deep', 'er'), { recursive: true })
+    await writeFile(p.join(root, 'a.env'), `GITHUB_TOKEN=${tok}\n`)
+    await writeFile(p.join(root, 'deep', 'er', 'b.json'), JSON.stringify({ auth: Buffer.from(`user:${tok}`).toString('base64') }))
+    await writeFile(p.join(root, 'deep', 'pat.txt'), pat)
+    await writeFile(p.join(root, 'plain.txt'), 'nothing to see; ghu_short; Z2h1X')
+    await writeFile(p.join(base, 'outside.txt'), tok)
+    let linked = false
+    if (process.platform !== 'win32') { await symlink(p.join(base, 'outside.txt'), p.join(root, 'link.txt')); linked = true }
+    const expected = [p.join(root, 'a.env'), p.join(root, 'deep', 'er', 'b.json'), p.join(root, 'deep', 'pat.txt')].sort()
+    assert.deepEqual(tokenSweep('check', root).sort(), expected)
+    assert.ok((await rf(p.join(root, 'a.env'), 'utf8')).length > 0, 'check empties nothing')
+    assert.deepEqual(tokenSweep('empty', root).sort(), expected)
+    for (const f of expected) assert.equal((await rf(f, 'utf8')).length, 0, f)
+    assert.equal(await rf(p.join(root, 'plain.txt'), 'utf8'), 'nothing to see; ghu_short; Z2h1X')
+    assert.equal(await rf(p.join(base, 'outside.txt'), 'utf8'), tok, 'the symlink was not followed')
+    if (linked) assert.ok(!tokenSweep('check', root).length)
+    assert.deepEqual(tokenSweep('check', p.join(base, 'missing')), [], 'a missing folder holds nothing')
+    // The same function as the node -e program the Codespace runs.
+    await writeFile(p.join(root, 'a.env'), tok)
+    const { spawnSync } = await import('node:child_process')
+    const check = spawnSync(process.execPath, ['-e', sweepJs(), 'check', root], { encoding: 'utf8' })
+    assert.equal(check.status, 3)
+    assert.match(check.stderr, /readable files holding a GitHub token: 1/)
+    const empty = spawnSync(process.execPath, ['-e', sweepJs(), 'empty', root], { encoding: 'utf8' })
+    assert.equal(empty.status, 0)
+    assert.equal(empty.stdout.trim(), 'emptied 1')
+    assert.equal(spawnSync(process.execPath, ['-e', sweepJs(), 'check', root]).status, 0)
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+/** A fake gh for a whole run: each ssh session is told apart by its command. */
+function scanExec({ setup = { code: 0, stdout: '', stderr: '' }, check = () => ({ code: 0, stdout: `${LOCKDOWN_OK}\n`, stderr: '' }), log = [] } = {}) {
+  return withConfig(async (cmd, args) => {
+    if (args[1] === 'create') return { code: 0, stdout: 'locked-xyz\n', stderr: '' }
+    if (args[0] === 'api') return { code: 0, stdout: 'Available\n', stderr: '' }
+    if (args[1] === 'ssh') {
+      const command = args[args.length - 1]
+      const kind = command === setupScript() ? 'setup' : command === 'sh -s' ? 'copy' : command.startsWith('env -i ') ? 'scan' : command === lockCheckScript() ? 'check' : command.startsWith('cat -- ') ? 'cat' : 'other'
+      log.push(kind)
+      if (kind === 'setup') return setup
+      if (kind === 'check') return check()
+      if (kind === 'cat') return { code: 0, stdout: '{"name":"x"}', stderr: '' }
+      return { code: 0, stdout: 'REPORT', stderr: '' }
+    }
+    return { code: 0, stdout: '', stderr: '' }
+  })
+}
+
+test('a setup whose lockdown does not hold is refused: nothing is scanned, and the Codespace is deleted even with --keep', async () => {
+  const log = []
+  const rt = createCodespaceRuntime({ exec: scanExec({ log, setup: { code: LOCKDOWN_FAILED, stdout: '', stderr: 'git-bouncer: sudo still works in the Codespace\n' } }) })
+  await assert.rejects(rt.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }),
+    e => /could not lock the Codespace's own GitHub token and sudo away from the scanner \(sudo still works in the Codespace\)/.test(e.message) && e.discardSandbox === true && e.session?.name === 'locked-xyz')
+  assert.deepEqual(log, ['setup'], 'no scanner copied, nothing scanned')
+  // Any other failure inside the Codespace is also never kept.
+  const other = createCodespaceRuntime({ exec: scanExec({ setup: { code: 1, stdout: '', stderr: 'curl: (6) no network' } }) })
+  await assert.rejects(other.scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }), e => /could not prepare/.test(e.message) && e.discardSandbox === true)
+})
+
+test('the lockdown is checked again after the scan; a run after which it no longer holds says so', async () => {
+  const log = []
+  const ok = await createCodespaceRuntime({ exec: scanExec({ log }) }).scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) })
+  assert.deepEqual(log, ['setup', 'copy', 'scan', 'check'])
+  assert.deepEqual(ok.problems, [])
+  assert.equal(ok.session.problem, undefined)
+  for (const check of [() => ({ code: LOCKDOWN_FAILED, stdout: '', stderr: 'git-bouncer: sudo still works in the Codespace' }), () => ({ code: 0, stdout: '', stderr: '' }), () => ({ code: 255, stdout: `${LOCKDOWN_OK}\n`, stderr: 'connection closed' })]) {
+    const lost = await createCodespaceRuntime({ exec: scanExec({ check }) }).scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) })
+    assert.deepEqual(lost.problems, [LOCKDOWN_LOST])
+    assert.equal(lost.session.problem, LOCKDOWN_LOST)
+    assert.equal(lost.reportText, 'REPORT', 'the report is still returned, and made incomplete by the problem')
+  }
+})
+
+test('readFile re-checks the lockdown before every read, and reads nothing once it fails', async () => {
+  let holds = true
+  const log = []
+  const rt = createCodespaceRuntime({ exec: scanExec({ log, check: () => (holds ? { code: 0, stdout: `${LOCKDOWN_OK}\n`, stderr: '' } : { code: LOCKDOWN_FAILED, stdout: '', stderr: 'x' }) }) })
+  const session = { name: 'locked-xyz' }
+  assert.equal(await rt.readFile(session, 'package.json'), '{"name":"x"}')
+  assert.deepEqual(log, ['check', 'cat'])
+  holds = false
+  assert.equal(await rt.readFile(session, 'package-lock.json'), null)
+  assert.deepEqual(log, ['check', 'cat', 'check'], 'nothing read once the check failed')
+  assert.equal(session.problem, LOCKDOWN_LOST)
+  holds = true
+  assert.equal(await rt.readFile(session, 'package.json'), null, 'and nothing more, even if a later check would pass')
+  assert.deepEqual(log, ['check', 'cat', 'check'])
+})
+
+test('a Codespace may be kept only after a clean run with the lockdown in place', () => {
+  const rt = createCodespaceRuntime({ exec: async () => ({ code: 1, stdout: '', stderr: '' }) })
+  assert.equal(rt.keepRefusal({ name: 'x' }, { complete: true }), null)
+  assert.match(rt.keepRefusal({ name: 'x' }, { complete: false }), /did not end normally/)
+  assert.equal(rt.keepRefusal({ name: 'x', problem: LOCKDOWN_LOST }, { complete: true }), LOCKDOWN_LOST)
 })
