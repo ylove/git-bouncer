@@ -5,11 +5,14 @@
 // exactly one JSON report between two marker lines that contain a nonce chosen by the host. Logs
 // go to stderr. Nothing from the scanned repository is ever executed.
 //
-//   echo <nonce> | node main.js --url https://github.com/o/r.git [--ref <ref>] --nonce-stdin [--dir /work/repo]
+//   echo <nonce> | node main.js --url https://github.com/o/r.git [--ref <ref>] [--proxy http://<ip>:<port>] --nonce-stdin [--dir /work/repo]
 //   echo <nonce> | node main.js --no-clone --dir <path> --nonce-stdin      (scan an existing folder; tests)
 //
 // The nonce arrives on stdin, not as an argument: arguments are readable by every process in the
 // container through /proc/<pid>/cmdline, stdin isn't.
+//
+// --proxy is the sandbox's egress proxy, chosen by the host (src/runtimes/container.js). Everything the
+// scanner and its tools fetch goes through it: there is no other way out of the sandbox's network.
 
 import { parseArgs } from 'node:util'
 import { readFileSync } from 'node:fs'
@@ -20,7 +23,7 @@ import { autorunChecks } from './checks/autorun.js'
 import { dependencyChecks } from './checks/deps.js'
 import { dotnetChecks } from './checks/dotnet.js'
 import { IOC_SNAPSHOT_DATE } from './checks/iocs.js'
-import { run } from './proc.js'
+import { run, useProxy } from './proc.js'
 
 export const SCHEMA_VERSION = 1
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version
@@ -36,9 +39,17 @@ const { values } = parseArgs({
     'skip-install': { type: 'boolean', default: false },
     osv: { type: 'string', default: 'osv-scanner' },
     'osv-config': { type: 'string', default: '/opt/bouncer/osv-scanner.toml' },
+    proxy: { type: 'string' },
   },
   strict: true,
 })
+
+if (values.proxy !== undefined) {
+  try { useProxy(values.proxy) } catch (e) {
+    process.stderr.write(`scanner: ${e.message}\n`)
+    process.exit(2)
+  }
+}
 
 async function readNonce() {
   let data = ''

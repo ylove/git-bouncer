@@ -19,6 +19,7 @@ function engine({ id = null, created = null, buildFails = false, version = '28.0
   const exec = async (cmd, args) => {
     calls.push(args)
     if (args[0] === 'version') return { code: 0, stdout: `${version}\n`, stderr: '' }
+    if (args[0] === 'info') return { code: 0, stdout: 'true\n', stderr: '' } // rootless Podman
     if (args[0] === 'image' && args[1] === 'inspect') return state.id ? { code: 0, stdout: `${state.id}\t${state.created}\n`, stderr: '' } : { code: 1, stdout: '', stderr: 'No such image' }
     if (args[0] === 'build') {
       if (buildFails) return { code: 1, stdout: '', stderr: 'network unreachable' }
@@ -72,8 +73,15 @@ test('the first build still fails loudly, and a missing image is built without -
 
 test('scan() reports scanner output that was cut off, so the result can never be a pass', async () => {
   for (const truncated of [true, false]) {
-    const exec = async (cmd, args) => (args[0] === 'exec' ? { code: 0, stdout: 'report', stderr: '', timedOut: false, truncated } : { code: 0, stdout: '', stderr: '' })
-    const r = await createContainerRuntime('docker', { exec }).scan({ url: 'https://github.com/a/b.git', nonce: '0'.repeat(32), image: ID })
+    // Just enough of an engine for the sandbox's network and proxy to come up (test/egress-runtime.test.js has the rest).
+    const exec = async (cmd, args) => {
+      if (args[0] === 'network' && args[1] === 'inspect') return { code: 0, stdout: 'true false [{"Subnet":"172.23.0.0/16"}]\n', stderr: '' }
+      if (args[0] === 'inspect') return { code: 0, stdout: JSON.stringify({ [args.at(-1).replace(/-proxy$/, '-net')]: { IPAddress: '172.23.0.2' } }), stderr: '' }
+      if (args[0] === 'exec' && args.includes('/tmp/egress.log')) return { code: 0, stdout: 'git-bouncer-proxy listening 3128\n', stderr: '' }
+      if (args[0] === 'exec') return { code: 0, stdout: 'report', stderr: '', timedOut: false, truncated }
+      return { code: 0, stdout: '', stderr: '' }
+    }
+    const r = await createContainerRuntime('docker', { exec, pollMs: 1 }).scan({ url: 'https://github.com/a/b.git', nonce: '0'.repeat(32), image: ID })
     assert.equal(r.truncated, truncated)
   }
 })
@@ -108,4 +116,15 @@ test('every gh call of the Codespaces runtime is pinned to github.com', async ()
 test('ssh into the Codespace sends no SetEnv from the user\'s config', () => {
   const at = SSH_OPTIONS.indexOf('SetEnv=GIT_BOUNCER=1')
   assert.ok(at > 0 && SSH_OPTIONS[at - 1] === '-o')
+})
+
+test('the build context and its log line can be set (the Codespaces runtime builds from its copy of the sandbox folder)', async () => {
+  const fresh = engine()
+  const said = []
+  assert.equal(await createContainerRuntime('docker', { exec: fresh.exec, now: () => NOW, onLog: s => said.push(s), buildContext: '/var/cs-home/bouncer/sandbox', buildNote: 'building over there' }).ensureImage('1.1.2'), ID2)
+  assert.equal(fresh.builds()[0].at(-1), '/var/cs-home/bouncer/sandbox')
+  assert.ok(said.includes('building over there'))
+  const local = engine()
+  await createContainerRuntime('docker', { exec: local.exec, now: () => NOW }).ensureImage('1.1.2')
+  assert.match(local.builds()[0].at(-1), /sandbox[\\/]?$/, 'locally, the packaged sandbox folder')
 })
