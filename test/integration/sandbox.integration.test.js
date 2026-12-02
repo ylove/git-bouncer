@@ -167,7 +167,8 @@ test('egress: the sandbox reaches nothing but its proxy, and the proxy only the 
     // (where a gateway would be: Docker's isolated network has none, Podman's has one).
     const netInfo = async (net, docker, podman) => (await run(engine, ['network', 'inspect', '--format', engine === 'podman' ? podman : docker, net])).stdout.trim()
     const bridgeGateway = await netInfo(engine === 'podman' ? 'podman' : 'bridge', '{{range .IPAM.Config}}{{.Gateway}}{{end}}', '{{range .Subnets}}{{.Gateway}}{{end}}')
-    const sandboxNetGateway = (await netInfo(session.network, '{{range .IPAM.Config}}{{.Subnet}}{{end}}', '{{range .Subnets}}{{.Gateway}}{{end}}')).replace(/\.0\/\d+$/, '.1')
+    // From the subnet on both engines: Podman shows no gateway (`<nil>`) for an internal network.
+    const sandboxNetGateway = (await netInfo(session.network, '{{range .IPAM.Config}}{{.Subnet}}{{end}}', '{{range .Subnets}}{{.Subnet}}{{end}}')).replace(/\.0\/\d+$/, '.1')
     assert.match(sandboxNetGateway, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)
 
     // Controls: from the proxy's side these ARE reachable, so the probes below test something real.
