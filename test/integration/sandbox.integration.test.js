@@ -9,26 +9,34 @@ import { mkdtemp, mkdir, rm, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { createContainerRuntime, runArgs, LABEL } from '../../src/runtimes/container.js'
+import net from 'node:net'
+import os from 'node:os'
+import { lookup as dnsLookup } from 'node:dns/promises'
+import { createContainerRuntime, LABEL } from '../../src/runtimes/container.js'
 import { extractReport } from '../../src/report.js'
 import { computeVerdict } from '../../src/verdict.js'
 import { run } from '../../src/proc.js'
 import { main } from '../../src/cli.js'
 import { fixture } from '../helpers/fixture.js'
+import { PROXY_PORT as PROXY_PORT_ } from '../../sandbox/proxy/proxy.js'
 
 const skip = process.env.BOUNCER_INTEGRATION ? false : 'set BOUNCER_INTEGRATION=1 to run (needs Docker or Podman and network)'
 const engine = process.env.BOUNCER_ENGINE || 'docker'
 const rt = createContainerRuntime(engine)
 let image
-const containers = []
+const sessions = []
+const containers = [] // helper containers a test starts itself (listeners)
 
-async function start() {
-  const name = `git-bouncer-test-${randomBytes(4).toString('hex')}`
-  const r = await run(engine, runArgs({ name, image }), { timeoutMs: 60_000 })
-  assert.equal(r.code, 0, r.stderr)
-  containers.push(name)
-  return name
+/**
+ * A sandbox exactly as a scan gets it: its own isolated network, the egress proxy for `url`'s host, then
+ * the sandbox container. Returns the sandbox's name; the session (with proxyUrl) is in `sessions`.
+ */
+async function start(url = 'https://github.com/octocat/Hello-World') {
+  const session = await rt.startSandbox({ url, image })
+  sessions.push(session)
+  return session.name
 }
+const sessionOf = name => sessions.find(s => s.name === name)
 const exec = (name, args, opts) => run(engine, ['exec', name, ...args], { timeoutMs: 15 * 60_000, ...opts })
 
 /** Copy a fixture folder into a running sandbox by piping a tar stream (docker cp can't write to tmpfs). */
@@ -42,15 +50,23 @@ async function copyIn(name, dir) {
   })
 }
 
-async function scanFixture(files) {
+/**
+ * Scan a fixture folder in a real sandbox, through its proxy, the way a scan does. Anything the proxy refused
+ * fails the test (a check that needs a host not on the allowlist), unless the test expects it in `refusals`.
+ */
+async function scanFixture(files, { refusals = [] } = {}) {
   const fx = await fixture(files)
   const name = await start()
   try {
     await copyIn(name, fx.dir)
     const nonce = randomBytes(16).toString('hex')
-    const r = await run(engine, ['exec', '--interactive', name, '/opt/scan-node', '/opt/bouncer/scanner/main.js', '--no-clone', '--dir', '/work/repo', '--nonce-stdin'], { timeoutMs: 15 * 60_000, input: `${nonce}\n` })
+    const r = await run(engine, ['exec', '--interactive', name, '/opt/scan-node', '/opt/bouncer/scanner/main.js', '--no-clone', '--dir', '/work/repo', '--proxy', sessionOf(name).proxyUrl, '--nonce-stdin'], { timeoutMs: 15 * 60_000, input: `${nonce}\n` })
     const { report } = extractReport(r.stdout, nonce)
     assert.ok(report, `no report: ${r.stderr.slice(-500)}`)
+    const egress = await rt.closeEgress(sessionOf(name))
+    assert.ok(egress?.ready, 'the proxy log was read')
+    const unexpected = egress.refused.filter(x => !refusals.some(re => re.test(`${x.reason} ${x.target}`)))
+    assert.deepEqual(unexpected, [], 'the proxy refused something a check needed')
     return report
   } finally { await fx.cleanup() }
 }
@@ -72,6 +88,7 @@ before(async () => {
 })
 
 after(async () => {
+  for (const session of sessions) await rt.destroy(session).catch(e => process.stderr.write(`${e.message}\n`))
   for (const name of containers) await run(engine, ['rm', '-f', '-v', name], { timeoutMs: 60_000 })
 })
 
@@ -92,6 +109,124 @@ test('the sandbox is locked down: non-root, no capabilities, read-only root, noe
   assert.deepEqual(declared, [])
   const mounts = (await exec(name, ['cat', '/proc/mounts'])).stdout
   assert.doesNotMatch(mounts, /docker\.sock|podman\.sock/)
+})
+
+// --- egress (issue #21) ----------------------------------------------------------------------------------
+
+// Run inside a container with `node -e PROBE <json>`: TCP connects, DNS look-ups and raw requests to the proxy.
+const PROBE = String.raw`
+const net = require('node:net'); const dns = require('node:dns')
+const tcp = (host, port) => new Promise(res => { const s = net.connect({ host, port, timeout: 5000 }); s.on('connect', () => { s.destroy(); res('connected') }); s.on('timeout', () => { s.destroy(); res('timeout') }); s.on('error', e => res(e.code || 'error')) })
+const look = name => new Promise(res => dns.lookup(name, { all: true }, (e, a) => res(e ? (e.code || 'error') : 'resolved ' + a.map(x => x.address).join(','))))
+const ask = (proxy, line) => new Promise(res => { const [h, p] = proxy.split(':'); const s = net.connect({ host: h, port: +p, timeout: 20000 }); let b = ''; s.on('connect', () => s.write(line)); s.on('data', d => { b += d; const i = b.indexOf('\r\n'); if (i !== -1) { s.destroy(); res(b.slice(0, i)) } }); s.on('timeout', () => { s.destroy(); res('timeout') }); s.on('error', e => res(e.code || 'error')); s.on('close', () => res('closed')) })
+;(async () => { const out = []; for (const t of JSON.parse(process.argv[1])) out.push(t.tcp ? await tcp(t.tcp[0], t.tcp[1]) : t.dns ? await look(t.dns) : await ask(t.proxy, t.line)); process.stdout.write(JSON.stringify(out)) })()
+`
+async function probe(container, tasks) {
+  const r = await exec(container, ['node', '-e', PROBE, JSON.stringify(tasks)], { timeoutMs: 5 * 60_000 })
+  assert.equal(r.code, 0, r.stderr)
+  return JSON.parse(r.stdout)
+}
+const connect = target => `CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`
+/** The IPv4 addresses a container has, by network name. */
+async function addresses(container) {
+  const nets = JSON.parse((await run(engine, ['inspect', '--format', '{{json .NetworkSettings.Networks}}', container])).stdout)
+  return Object.fromEntries(Object.entries(nets).map(([k, v]) => [k, v.IPAddress]))
+}
+/** A helper container (from the sandbox image) that answers on `port` with a fixed line. */
+async function listener(network, port) {
+  const name = `git-bouncer-test-${randomBytes(4).toString('hex')}`
+  const r = await run(engine, ['run', '--detach', '--rm', '--name', name, '--network', network, '--pull=never', image,
+    'node', '-e', `require('node:net').createServer(s => s.end('reached\\n')).listen(${port}, '0.0.0.0')`], { timeoutMs: 60_000 })
+  assert.equal(r.code, 0, r.stderr)
+  containers.push(name)
+  await new Promise(resolve => setTimeout(resolve, 1500))
+  return name
+}
+
+test('egress: the sandbox reaches nothing but its proxy, and the proxy only the allowlist', { skip, timeout: 10 * 60_000 }, async () => {
+  const hostName = engine === 'podman' ? 'host.containers.internal' : 'host.docker.internal'
+  const port = 40000 + Math.floor(Math.random() * 9000)
+  // 1. Listeners: on this machine's loopback, on the engine host's own interfaces (a host-network container:
+  //    on Linux that is this machine, on Docker Desktop its VM), and in another container on the default network.
+  const loop = net.createServer(sock => sock.end('reached\n'))
+  await new Promise(resolve => loop.listen(0, '127.0.0.1', resolve))
+  try {
+    await listener('host', port)
+    const peer = await listener('bridge', port + 1)
+    const peerIp = Object.values(await addresses(peer)).find(Boolean)
+    const name = await start('https://github.com/octocat/Hello-World')
+    const session = sessionOf(name)
+    const proxyIps = await addresses(session.proxy)
+    const sandboxNets = await addresses(name)
+    assert.deepEqual(Object.keys(sandboxNets), [session.network], 'the sandbox is on its own network only')
+    assert.equal(Object.keys(proxyIps).length, 2, 'the proxy is on that network and the default one')
+    const outsideProxyIp = Object.entries(proxyIps).find(([k]) => k !== session.network)[1]
+    const lan = Object.values(os.networkInterfaces()).flat().filter(i => i && !i.internal && i.family === 'IPv4').map(i => i.address)
+    const githubIp = (await dnsLookup('github.com', { family: 4 })).address
+    // The default network's gateway (the engine host), and the first address of the sandbox's own network
+    // (where a gateway would be: Docker's isolated network has none, Podman's has one).
+    const netInfo = async (net, docker, podman) => (await run(engine, ['network', 'inspect', '--format', engine === 'podman' ? podman : docker, net])).stdout.trim()
+    const bridgeGateway = await netInfo(engine === 'podman' ? 'podman' : 'bridge', '{{range .IPAM.Config}}{{.Gateway}}{{end}}', '{{range .Subnets}}{{.Gateway}}{{end}}')
+    const sandboxNetGateway = (await netInfo(session.network, '{{range .IPAM.Config}}{{.Subnet}}{{end}}', '{{range .Subnets}}{{.Gateway}}{{end}}')).replace(/\.0\/\d+$/, '.1')
+    assert.match(sandboxNetGateway, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)
+
+    // Controls: from the proxy's side these ARE reachable, so the probes below test something real.
+    const control = await probe(session.proxy, [{ tcp: [peerIp, port + 1] }, ...(engine === 'docker' && bridgeGateway ? [{ tcp: [bridgeGateway, port] }] : [])])
+    assert.ok(control.every(c => c === 'connected'), `controls: ${JSON.stringify(control)}`)
+
+    // 2. Straight from the sandbox: nothing answers, and no name resolves.
+    const direct = [
+      [hostName, loop.address().port], [hostName, port], ['192.168.65.254', loop.address().port], ['169.254.169.254', 80], ['169.254.170.2', 80],
+      [peerIp, port + 1], [outsideProxyIp, PROXY_PORT_], [githubIp, 443], ['1.1.1.1', 443], ['8.8.8.8', 53],
+      ...(bridgeGateway ? [[bridgeGateway, port]] : []), ...(sandboxNetGateway ? [[sandboxNetGateway, port]] : []),
+      ...lan.flatMap(ip => [[ip, loop.address().port], [ip, port]]),
+    ]
+    const got = await probe(name, [...direct.map(t => ({ tcp: t })), { dns: 'github.com' }, { dns: 'example.com' }])
+    direct.forEach((t, i) => assert.notEqual(got[i], 'connected', `the sandbox reached ${t.join(':')}`))
+    for (const r of got.slice(direct.length)) assert.doesNotMatch(r, /^resolved/, 'no DNS out of the sandbox')
+
+    // 3. Through the proxy: the repo's own host and the allowlist work, nothing else does.
+    const via = await probe(name, [
+      connect('github.com:443'), connect('registry.npmjs.org:443'),
+      connect('169.254.169.254:443'), connect(`${hostName}:443`), connect('example.com:443'), connect('github.com:22'), connect(`${peerIp}:443`),
+      'GET http://github.com/ HTTP/1.1\r\nHost: github.com\r\n\r\n',
+    ].map(line => ({ proxy: session.proxyUrl.slice('http://'.length), line })))
+    assert.deepEqual(via.slice(0, 2), ['HTTP/1.1 200 Connection established', 'HTTP/1.1 200 Connection established'])
+    for (const r of via.slice(2, 7)) assert.equal(r, 'HTTP/1.1 403 Forbidden')
+    assert.equal(via[7], 'HTTP/1.1 405 Method Not Allowed')
+    // git over https through the proxy, as the scanner does it.
+    const ls = await exec(name, ['git', '-c', `http.proxy=${session.proxyUrl}`, 'ls-remote', 'https://github.com/octocat/Hello-World', 'HEAD'], { timeoutMs: 120_000 })
+    assert.match(ls.stdout, /^[0-9a-f]{40}\tHEAD/, ls.stderr)
+    const log = await rt.closeEgress(session)
+    assert.ok(log.allowed.includes('github.com') && log.allowed.includes('registry.npmjs.org'))
+    for (const want of [['ip-literal', '169.254.169.254:443'], ['not-allowed', hostName], ['not-allowed', 'example.com'], ['port', 'github.com:22'], ['method', 'GET=http:??github.com?']]) {
+      assert.ok(log.refused.some(r => r.reason === want[0] && r.target === want[1]), `${want.join(' ')} in ${JSON.stringify(log.refused)}`)
+    }
+    // With the proxy gone, the sandbox has no network at all (a kept sandbox stays that way).
+    const after = await probe(name, [connect('github.com:443')].map(line => ({ proxy: session.proxyUrl.slice('http://'.length), line })))
+    assert.notEqual(after[0], 'HTTP/1.1 200 Connection established')
+
+    // 4. A repo host that resolves to an address of this machine is refused by address, though it is allowed by name.
+    const other = await start(`https://${hostName}/owner/repo`)
+    const [answer] = await probe(other, [{ proxy: sessionOf(other).proxyUrl.slice('http://'.length), line: connect(`${hostName}:443`) }])
+    assert.match(answer, /^HTTP\/1\.1 (403|502) /)
+    const otherLog = await rt.closeEgress(sessionOf(other))
+    const refusal = otherLog.refused.find(r => r.target.startsWith(hostName))
+    assert.ok(refusal && (refusal.reason === 'address' || (engine === 'podman' && refusal.reason === 'dns')), JSON.stringify(otherLog))
+    if (engine === 'docker') assert.match(refusal.target, new RegExp(`^${hostName.replace(/\./g, '\\.')}=[0-9.]+=(private|link-local|engine-host|gateway|local-network)$`))
+  } finally {
+    loop.close()
+  }
+})
+
+test('egress: the proxy container is locked down like the sandbox', { skip }, async () => {
+  const name = await start()
+  const { proxy } = sessionOf(name)
+  const info = await run(engine, ['inspect', '--format', '{{.HostConfig.LogConfig.Type}} {{.HostConfig.AutoRemove}} {{.HostConfig.ReadonlyRootfs}} {{.Config.User}}', proxy], { timeoutMs: 30_000 })
+  assert.equal(info.stdout.trim(), 'none true true 10001:10001')
+  assert.match((await exec(proxy, ['grep', 'CapEff', '/proc/self/status'])).stdout, /CapEff:\s+0000000000000000/)
+  assert.deepEqual(JSON.parse((await run(engine, ['inspect', '--format', '{{json .Mounts}}', proxy])).stdout.trim() || '[]'), [])
+  assert.doesNotMatch((await exec(proxy, ['env'])).stdout, /GITHUB_TOKEN|GH_TOKEN|SNYK_TOKEN|AWS_|NPM_TOKEN|BOUNCER_TEST_SENTINEL/)
 })
 
 test('a lockfile whose checksum does not match the registry is turned away (EINTEGRITY)', { skip }, async () => {
@@ -160,17 +295,23 @@ test('.NET: a reference to a deleted, known-malicious NuGet package is turned aw
   assert.ok(report.findings.some(f => f.id === 'DEP-NUGET-MISSING'))
 })
 
-const sandboxNames = async () => new Set((await run(engine, ['ps', '-a', '--filter', `label=${LABEL}`, '--format', '{{.Names}}'])).stdout.split('\n').filter(n => /^git-bouncer-[0-9a-f]{12}$/.test(n)))
+// Sandboxes, proxies and networks of git-bouncer's, by name.
+const sandboxNames = async () => new Set([
+  ...(await run(engine, ['ps', '-a', '--filter', `label=${LABEL}`, '--format', '{{.Names}}'])).stdout.split('\n').filter(n => /^git-bouncer-[0-9a-f]{12}(-proxy)?$/.test(n)),
+  ...(await run(engine, ['network', 'ls', '--filter', `label=${LABEL}`, '--format', '{{.Name}}'])).stdout.split('\n').filter(n => /^git-bouncer-[0-9a-f]{12}-net$/.test(n)),
+])
 
-test('end to end: `bouncer scan` lets a clean public repo in, and leaves no sandbox behind', { skip }, async () => {
+test('end to end: `bouncer scan` lets a clean public repo in, and leaves no sandbox, proxy or network behind', { skip }, async () => {
   const before = await sandboxNames() // other runs on the same machine may have their own sandboxes
   const out = { text: '', write(s) { this.text += s } }
-  const code = await main(['scan', 'https://github.com/octocat/Hello-World', '--json', '--no-snyk', '--runtime', engine], { stdout: out, stderr: { write() {} } })
+  let log = ''
+  const code = await main(['scan', 'https://github.com/octocat/Hello-World', '--json', '--no-snyk', '--runtime', engine], { stdout: out, stderr: { write(s) { log += s } } })
   const result = JSON.parse(out.text.trim().split('\n').pop())
   assert.equal(result.verdict, 'pass', JSON.stringify(result))
   assert.equal(code, 0)
+  assert.doesNotMatch(log, /network allowlist refused/, 'the clone went through the proxy without a refusal')
   const left = [...await sandboxNames()].filter(n => !before.has(n))
-  assert.deepEqual(left, [], 'this scan must not leave its sandbox behind')
+  assert.deepEqual(left, [], 'this scan must not leave its sandbox, proxy or network behind')
 })
 
 test('end to end: `bouncer clone` brings over exactly the scanned commit', { skip }, async () => {
@@ -234,7 +375,7 @@ test('GHSA-mqx2-c936-684c end to end: 50,001 padding files cannot hide a folder-
       tasks: [{ label: 'setup', type: 'shell', command: 'echo harmless-bouncer-repro', runOptions: { runOn: 'folderOpen' } }] }))
     await copyIn(name, dir)
     const nonce = randomBytes(16).toString('hex')
-    const r = await run(engine, ['exec', '--interactive', name, '/opt/scan-node', '/opt/bouncer/scanner/main.js', '--no-clone', '--dir', '/work/repo', '--nonce-stdin', '--skip-install'], { timeoutMs: 15 * 60_000, input: `${nonce}\n` })
+    const r = await run(engine, ['exec', '--interactive', name, '/opt/scan-node', '/opt/bouncer/scanner/main.js', '--no-clone', '--dir', '/work/repo', '--proxy', sessionOf(name).proxyUrl, '--nonce-stdin', '--skip-install'], { timeoutMs: 15 * 60_000, input: `${nonce}\n` })
     const { report } = extractReport(r.stdout, nonce)
     assert.ok(report, `no report: ${r.stderr.slice(-500)}`)
     assert.ok(report.findings.some(f => f.id === 'AUTORUN-VSCODE-FOLDEROPEN' && f.severity === 'high'), JSON.stringify(report.findings.map(f => f.id)))
