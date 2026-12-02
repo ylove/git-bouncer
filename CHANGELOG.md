@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.2
+
+### Security
+
+- **Codespaces: the Codespace's own GitHub token is locked away from the scanner.** Every Codespace holds a GitHub token for the repo it was created from, in files its user can read, and that user has passwordless `sudo`. The token is not read-only, as the docs said before: even for people who can't push to `ylove/git-bouncer`, GitHub can use it to create a fork under their account (or link their existing fork) and write to it. Before the scanner runs, git-bouncer now empties those files (and any other file under `/workspaces/.codespaces` holding a GitHub token), gives the Codespace's settings folders to root read-only, closes the Codespaces agent's folder and removes `sudo`. It checks this after setup, after the scan and before every file it reads back. If a check fails, the Codespace is deleted and the result is incomplete. The token stays valid on GitHub's side until the Codespace is deleted. See THREAT_MODEL T9 and [docs/codespaces.md](docs/codespaces.md).
+- **Codespaces: `--keep` keeps a Codespace only after a clean run.** A Codespace whose setup or scan didn't end normally, or whose lockdown no longer held, is deleted at once (before Snyk or any question), even with `--keep`. A kept Codespace stays locked down: no `sudo`, and the Codespace's own credential files closed.
+
 ## 1.1.1
 
 A security release. Upgrade with `npm install -g git-bouncer@1.1.1`; the sandbox image is rebuilt automatically. 1.1.0 was tagged but never published to npm: a full audit of the repository, started after reports from [@ChiefGyk3D](https://github.com/ChiefGyk3D) (#36, #37, #38, #39), found problems that had to be fixed first. Everything listed under 1.1.0 below is in this release. Several of these fixes also apply to 1.0.1, so 1.0.1 users should upgrade.
