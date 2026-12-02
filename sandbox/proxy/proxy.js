@@ -27,7 +27,11 @@ import { fileURLToPath } from 'node:url'
 export const PROXY_PORT = 3128
 
 export const LIMITS = Object.freeze({
-  maxConnections: 64,
+  maxConnections: 256,
+  // npm keeps idle connections open for reuse, so a big install can briefly want more than that at once.
+  // Those wait for a free slot (up to queueWaitMs) instead of being refused.
+  maxWaiting: 1024,
+  queueWaitMs: 60_000,
   headBytes: 8 * 1024,
   headTimeoutMs: 10_000,
   dnsTimeoutMs: 10_000,
@@ -365,11 +369,29 @@ export function startProxy({ allow, port = PROXY_PORT, host = '0.0.0.0', limits 
     upstream.pipe(client)
   }
 
+  const waiting = []
+  const next = () => {
+    while (active < limits.maxConnections && waiting.length) {
+      const w = waiting.shift()
+      clearTimeout(w.timer)
+      if (!w.client.destroyed) serve(w.client)
+    }
+  }
   const server = net.createServer(client => {
     client.on('error', () => {})
-    if (active >= limits.maxConnections) return refuse(client, 503, 'busy', '-')
+    if (active < limits.maxConnections) return serve(client)
+    if (waiting.length >= limits.maxWaiting) return refuse(client, 503, 'busy', '-')
+    const w = { client, timer: setTimeout(() => {
+      const i = waiting.indexOf(w)
+      if (i !== -1) waiting.splice(i, 1)
+      refuse(client, 503, 'busy', '-')
+    }, limits.queueWaitMs) }
+    client.once('close', () => { const i = waiting.indexOf(w); if (i !== -1) { waiting.splice(i, 1); clearTimeout(w.timer) } })
+    waiting.push(w)
+  })
+  function serve(client) {
     active++
-    client.once('close', () => { active-- })
+    client.once('close', () => { active--; next() })
     client.setTimeout(limits.headTimeoutMs, () => refuse(client, 408, 'head-timeout', '-'))
     let head = Buffer.alloc(0)
     const onData = chunk => {
@@ -385,8 +407,8 @@ export function startProxy({ allow, port = PROXY_PORT, host = '0.0.0.0', limits 
       tunnel(client, decision.host, head.subarray(end + 4)).catch(() => client.destroy())
     }
     client.on('data', onData)
-  })
-  server.maxConnections = limits.maxConnections * 2 // a hard ceiling under the polite 503 above
+  }
+  server.maxConnections = limits.maxConnections + limits.maxWaiting + 64 // a hard ceiling above the queue and its polite 503
   return new Promise((resolve, reject) => {
     server.once('error', reject)
     server.listen(port, host, () => { server.off('error', reject); resolve(server) })

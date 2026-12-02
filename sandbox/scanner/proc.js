@@ -36,6 +36,8 @@ function proxyEnv() {
     HTTPS_PROXY: proxyUrl, https_proxy: proxyUrl, HTTP_PROXY: proxyUrl, http_proxy: proxyUrl,
     // npm reads its own settings first; its Sigstore look-ups (`npm audit signatures`) read HTTPS_PROXY.
     npm_config_https_proxy: proxyUrl, npm_config_proxy: proxyUrl,
+    // Fewer parallel connections than npm's default, so a large install stays well inside the proxy's limit.
+    npm_config_maxsockets: '16',
     // Nothing bypasses it (there is no other way out anyway); this also outranks a repo .npmrc's noproxy.
     NO_PROXY: '', no_proxy: '', npm_config_noproxy: '',
   }

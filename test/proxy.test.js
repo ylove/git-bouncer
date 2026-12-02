@@ -291,7 +291,7 @@ test('refusals: plain http, other ports, IP literals and unlisted names, each lo
 })
 
 test('limits: too many connections, a slow or oversized request head, and an idle tunnel are all cut off', async () => {
-  const h = await harness({ limits: { maxConnections: 2, headTimeoutMs: 200, headBytes: 256, idleMs: 300 } })
+  const h = await harness({ limits: { maxConnections: 2, maxWaiting: 0, headTimeoutMs: 200, headBytes: 256, idleMs: 300 } })
   try {
     // Two idle connections hold both slots: the third is turned away at once.
     const hold = [h.talk('CONN', { waitMs: 150 }), h.talk('CONN', { waitMs: 150 })]
@@ -306,5 +306,23 @@ test('limits: too many connections, a slow or oversized request head, and an idl
     assert.match(got, /^HTTP\/1\.1 200 /)
     assert.ok(Date.now() - t < 3000, 'an idle tunnel is closed after the idle limit')
     for (const r of ['busy', 'head-timeout', 'head-too-large']) assert.ok(h.lines.some(l => l.startsWith(`git-bouncer-proxy refused ${r} `)), r)
+  } finally { await h.close() }
+})
+
+test('a connection over the limit waits for a free slot instead of being refused, and only a full queue is "busy"', async () => {
+  const h = await harness({ limits: { maxConnections: 1, maxWaiting: 1, queueWaitMs: 2_000, headTimeoutMs: 1_000 } })
+  try {
+    const { connect } = await import('node:net')
+    const open = () => new Promise(resolve => { const s = connect(h.port, '127.0.0.1', () => resolve(s)) })
+    const first = await open() // holds the only slot (its request never completes until it closes)
+    const second = await open() // waits
+    const third = await open() // queue full: refused at once
+    const reply = await new Promise(resolve => { let b = ''; third.on('data', d => { b += d }); third.on('close', () => resolve(b)) })
+    assert.match(reply, /^HTTP\/1\.1 503/)
+    let secondGot = ''
+    second.on('data', d => { secondGot += d })
+    first.destroy() // frees the slot: the waiting one is served (its head times out, so it gets an answer)
+    await new Promise(resolve => second.on('close', resolve))
+    assert.match(secondGot, /^HTTP\/1\.1 408/, 'the waiting connection was served, not refused as busy')
   } finally { await h.close() }
 })

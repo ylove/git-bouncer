@@ -371,7 +371,7 @@ export async function check(cmd, deps) {
       out.note(runtime.name !== 'codespace'
         ? `Sandbox kept: ${session.name}${session.network ? ` (remove it with: ${removeHint(runtime, session)})` : ''}`
         : session.name
-          ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name}). ${session.container?.name ? ` The scan ran in the sandbox container ${session.container.name} inside it (docker exec -it ${session.container.name} sh).` : ''} The Codespace is kept as the scan left it: no sudo, and its own credential files closed. It stops after ten idle minutes and is deleted an hour after that.`
+          ? `Codespace kept: ${session.name}. Look around with: gh codespace ssh --codespace ${session.name}   (then: gh codespace delete --codespace ${session.name}). ${session.container?.name ? `The scan ran in the sandbox container ${session.container.name} inside it (docker exec -it ${session.container.name} sh). ` : ''}The Codespace is kept as the scan left it: no sudo, and its own credential files closed. It stops after ten idle minutes and is deleted an hour after that.`
           : `A Codespace may have been left behind while it was being created: look for "${session.displayName}" in \`gh codespace list\` and delete it with \`gh codespace delete\`. It is deleted automatically within about an hour and ten minutes.`)
     }
   }
