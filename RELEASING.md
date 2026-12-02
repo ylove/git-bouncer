@@ -36,7 +36,7 @@ The approval with 2FA is the one step an attacker with a stolen GitHub credentia
 
 1. Only approve a stage you started yourself, minutes ago, from a tag you pushed.
 2. In a clean clone at the tag, run `npm pack --ignore-scripts` and compare its integrity (`npm pack --json` prints it) with the staged version's. They must be identical: the build is reproducible.
-3. Then approve.
+3. Then approve, and publish the draft GitHub release.
 
 The release workflow also waits for every required check (`CI green`, both CodeQL jobs, zizmor and the rest) to pass on the tagged commit, and refuses to build otherwise. Like the "tag must be on main" check, that lives in the tagged commit's own workflow file, so it guards against releasing by mistake, not against someone who can push a tag with a different workflow.
 
@@ -49,4 +49,4 @@ npm install -g git-bouncer@X.Y.Z
 npm audit signatures --global   # shows git-bouncer with a verified provenance attestation
 ```
 
-The GitHub release has the exact `.tgz` that was published, plus its CycloneDX SBOM.
+The workflow creates the GitHub release as a **draft**, with the exact `.tgz` that was staged plus its CycloneDX SBOM. Publish the draft (Releases → Edit → Publish) after you have approved the staged version on npm, so the two always match.
