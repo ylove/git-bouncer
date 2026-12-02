@@ -2,6 +2,8 @@
 
 ## 1.1.2
 
+A security release. Upgrade with `npm install -g git-bouncer@1.1.2`; the sandbox image is rebuilt automatically. If you used the GitHub Codespaces runtime with 1.1.1, upgrade: from this release on, 1.1.1 refuses to create a Codespace and says so, because the Codespace configuration it checks for has changed.
+
 ### Security
 
 - **Egress allowlist for the sandbox** (#21). With Docker or Podman, the sandbox now runs on its own internal network with no route out, and its only way online is an egress proxy in a second locked-down container. The proxy tunnels HTTPS only, to the repo's git host, `registry.npmjs.org`, `tuf-repo-cdn.sigstore.dev`, `api.osv.dev` and nuget.org, and refuses any name that resolves to a private, loopback, link-local or otherwise local address. Before, the sandbox could reach services on your machine (including ones bound to 127.0.0.1, on Docker Desktop), other containers, your local network and a cloud metadata server. The sandbox gets no DNS. See THREAT_MODEL.md, T11.
@@ -15,7 +17,7 @@
 - The CLI prints what the proxy refused. A dependency that a registry package pulls from another server is refused, so the sandbox install fails and the result is incomplete.
 - A kept sandbox (`--keep`) has no network: the proxy is removed when the scanner finishes. Remove a kept sandbox with `docker rm -f <name>`, then `docker network rm <name>-net` (git-bouncer prints both).
 - The stale-sandbox sweep also removes leftover proxies and networks.
-- The Codespaces and cloud runtimes are unchanged: they have no egress allowlist (docs/codespaces.md, docs/cloud.md).
+- The Codespaces runtime gets the same isolated network and egress proxy, inside the Codespace. The cloud runtimes are unchanged: they have no egress allowlist (docs/cloud.md).
 
 ## 1.1.1
 
