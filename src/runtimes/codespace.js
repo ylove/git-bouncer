@@ -417,7 +417,8 @@ export function createCodespaceRuntime({ exec = run, onLog = () => {}, branch = 
         // The lockdown must still be in place once the scanner has run; if not, the run can't be trusted.
         const problems = []
         if (!await lockdownHolds(name)) { session.problem = LOCKDOWN_LOST; problems.push(LOCKDOWN_LOST) }
-        return { reportText: r.reportText, exitCode: r.exitCode, timedOut: r.timedOut, truncated: r.truncated === true, session, problems }
+        // `egress`: what the sandbox's network allowlist saw, whenever container.js runs one (it runs here too).
+        return { reportText: r.reportText, exitCode: r.exitCode, timedOut: r.timedOut, truncated: r.truncated === true, session, problems, egress: r.egress ?? null }
       } catch (e) {
         throw Object.assign(e, { session, discardSandbox: true })
       }

@@ -328,15 +328,27 @@ function scanExec({ setup = { code: 0, stdout: 'BOUNCER-HOME=/var/cs-home\n', st
     if (w[0] !== 'docker') { log.push(`other ${command.slice(0, 20)}`); return { code: 1, stdout: '', stderr: 'unexpected' } }
     const a = w.slice(1)
     docker.push({ args: a, input: o.input })
-    log.push(`docker ${a[0] === 'image' ? 'image inspect' : a[0]}${a[0] === 'exec' && a.includes('cat') ? ' cat' : ''}`)
-    if (a[0] === 'image') return built ? { code: 0, stdout: `${IMAGE}\t2026-12-01T10:00:00Z\n`, stderr: '' } : { code: 1, stdout: '', stderr: 'No such image' }
+    const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' })
+    const runName = a[0] === 'run' ? a[a.indexOf('--name') + 1] : ''
+    // The main steps are logged by name; the egress allowlist's network and proxy steps (when container.js
+    // runs one) as "docker other", or "docker run proxy".
+    log.push(a[0] === 'image' ? 'docker image inspect' : a[0] === 'build' ? 'docker build' : a[0] === 'run' ? (runName.endsWith('-proxy') ? 'docker run proxy' : 'docker run')
+      : a[0] === 'exec' && a.includes(SCANNER_NODE) ? 'docker exec' : a[0] === 'exec' && a.includes('/work/repo/package.json') ? 'docker exec cat'
+        : a[0] === 'exec' && a.some(x => x.startsWith('/work/repo/')) ? 'docker exec cat' : 'docker other')
+    if (a[0] === 'image') return built ? ok(`${IMAGE}\t2026-12-01T10:00:00Z\n`) : { code: 1, stdout: '', stderr: 'No such image' }
     if (a[0] === 'build') { if (build.code === 0) built = true; return build }
-    if (a[0] === 'run') return start
-    if (a[0] === 'exec' && a.includes('cat')) return { code: 0, stdout: '{"name":"x"}', stderr: '' }
+    if (a[0] === 'run') return runName.endsWith('-proxy') ? ok('pid\n') : start
+    if (a[0] === 'network') return a[1] === 'inspect' ? ok('true false [{"Subnet":"172.30.0.0/16"}]\n') : ok()
+    if (a[0] === 'inspect') return ok(`${JSON.stringify({ bridge: { IPAddress: '172.17.0.5' }, [a.at(-1).replace(/-proxy$/, '-net')]: { IPAddress: '172.30.0.2' } })}\n`)
+    if (a[0] === 'exec' && a.includes('/tmp/egress.log')) return ok('git-bouncer-proxy listening 3128\n')
+    if (a[0] === 'exec' && a.some(x => x.startsWith('/work/repo/'))) return ok('{"name":"x"}')
     if (a[0] === 'exec') { if (o.onStderr && scan.stderr) o.onStderr(scan.stderr); return scan }
-    return { code: 0, stdout: '', stderr: '' }
+    return ok()
   })
 }
+
+/** The main steps of a run, without the egress allowlist's network and proxy steps. */
+const mainSteps = log => log.filter(l => l !== 'docker other' && l !== 'docker run proxy')
 
 test('the scan builds git-bouncer\'s sandbox image in the Codespace and runs the scanner in that hardened container, as locally', async () => {
   const log = []
@@ -345,18 +357,25 @@ test('the scan builds git-bouncer\'s sandbox image in the Codespace and runs the
   await rt.ensureImage('9.9.9')
   const nonce = 'f'.repeat(32)
   const r = await rt.scan({ url: 'https://github.com/a/b.git', ref: 'v1.0.0', nonce })
-  assert.deepEqual(log, ['setup', 'copy', 'docker image inspect', 'docker build', 'docker image inspect', 'lock', 'docker run', 'docker exec', 'check'])
-  const [, build, , run, exec] = docker
+  assert.deepEqual(mainSteps(log), ['setup', 'copy', 'docker image inspect', 'docker build', 'docker image inspect', 'lock', 'docker run', 'docker exec', 'check'])
+  const build = docker.find(d => d.args[0] === 'build')
+  const run = docker.find(d => d.args[0] === 'run' && !d.args[d.args.indexOf('--name') + 1].endsWith('-proxy'))
+  const exec = docker.find(d => d.args[0] === 'exec' && d.args.includes(SCANNER_NODE))
   // Built from the copy of the sandbox folder in the Codespace, tagged like a local image.
   assert.deepEqual(build.args.slice(-5), ['--tag', build.args[build.args.indexOf('--tag') + 1], '--label', LABEL, '/var/cs-home/bouncer/sandbox'])
   assert.match(build.args[build.args.indexOf('--tag') + 1], /^git-bouncer-sandbox:9\.9\.9-[0-9a-f]{16}$/)
   // Started by image ID with exactly the local runtime's flags: no mounts, no environment, nothing privileged.
   const name = run.args[run.args.indexOf('--name') + 1]
   assert.match(name, /^git-bouncer-[0-9a-f]{12}$/)
-  assert.deepEqual(run.args, runArgs({ name, image: IMAGE }))
+  // On its own network when container.js gives it one (the egress allowlist), as locally; otherwise the default.
+  const network = run.args[run.args.indexOf('--network') + 1]
+  assert.deepEqual(run.args, runArgs({ name, image: IMAGE, ...(network === 'bridge' ? {} : { network }) }))
   for (const flag of ['-v', '--volume', '--mount', '-e', '--env', '--env-file', '--privileged', '--network=host']) assert.ok(!run.args.includes(flag), flag)
   // The scanner, from the non-dumpable node, with the nonce on stdin only.
-  assert.deepEqual(exec.args, ['exec', '--interactive', name, SCANNER_NODE, '/opt/bouncer/scanner/main.js', '--url', 'https://github.com/a/b.git', '--nonce-stdin', '--ref', 'v1.0.0'])
+  const proxy = exec.args.includes('--proxy') ? exec.args[exec.args.indexOf('--proxy') + 1] : null
+  if (proxy !== null) assert.match(proxy, /^http:\/\/172\.30\.0\.2:\d+$/)
+  assert.deepEqual(exec.args.filter((x, i, all) => x !== '--proxy' && all[i - 1] !== '--proxy'),
+    ['exec', '--interactive', name, SCANNER_NODE, '/opt/bouncer/scanner/main.js', '--url', 'https://github.com/a/b.git', '--nonce-stdin', '--ref', 'v1.0.0'])
   assert.equal(exec.input, `${nonce}\n`)
   assert.ok(!docker.some(d => d.args.some(x => x.includes(nonce))), 'the nonce is never on a command line')
   assert.deepEqual({ reportText: r.reportText, exitCode: r.exitCode, problems: r.problems }, { reportText: 'REPORT', exitCode: 0, problems: [] })
@@ -368,7 +387,7 @@ test('the scanned repo\'s URL and ref reach the container as single words, whate
   const docker = []
   const ref = "v1'; touch /tmp/pwned; echo '$(id)"
   await createCodespaceRuntime({ exec: scanExec({ docker }) }).scan({ url: 'https://github.com/a/b.git', ref, nonce: 'f'.repeat(32) })
-  const exec = docker.find(d => d.args[0] === 'exec')
+  const exec = docker.find(d => d.args[0] === 'exec' && d.args.includes(SCANNER_NODE))
   assert.equal(exec.args[exec.args.indexOf('--ref') + 1], ref)
 })
 
@@ -386,7 +405,7 @@ test('every way a Codespace scan fails before the scanner runs deletes the Codes
     const log = []
     await assert.rejects(createCodespaceRuntime({ exec: scanExec({ ...answers, log }) }).scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }),
       e => message.test(e.message) && e.discardSandbox === true && e.session?.name === 'locked-xyz', message.source)
-    assert.deepEqual(log, steps, message.source)
+    assert.deepEqual(mainSteps(log), steps, message.source)
   }
 })
 
