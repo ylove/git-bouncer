@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { shQuote, setupScript, createArgs, createCodespaceRuntime, DEVCONTAINER, DEVCONTAINER_SHA256, SSH_OPTIONS, validBranch, sandboxCopyScript, dockerOverSsh,
   CODESPACES_DIR, TOKEN_FILES, LOCKDOWN_FAILED, LOCKDOWN_OK, LOCKDOWN_LOST, tokenSweep, sweepJs, lockCheckScript, lockdownScript, lockStepScript } from '../src/runtimes/codespace.js'
-import { runArgs, LABEL, SCANNER_NODE } from '../src/runtimes/container.js'
+import { runArgs, LABEL, SCANNER_NODE, networkCreateArgs, NETWORK_INSPECT_FORMAT, SANDBOX_DNS, proxyRunArgs, egressAllowlist } from '../src/runtimes/container.js'
 
 // The real sandbox config as committed (a Windows checkout may have turned its LFs into CRLFs; GitHub serves
 // the committed bytes), and as GitHub's contents API returns it (base64, wrapped).
@@ -312,8 +312,12 @@ const IMAGE = `sha256:${'e'.repeat(64)}`
  * Docker would. `log` gets one entry per ssh session, `sshCalls` the gh arguments of each.
  */
 function scanExec({ setup = { code: 0, stdout: 'BOUNCER-HOME=/var/cs-home\n', stderr: '' }, lock = { code: 0, stdout: `${LOCKDOWN_OK}\n`, stderr: '' }, check = () => ({ code: 0, stdout: `${LOCKDOWN_OK}\n`, stderr: '' }),
-  build = { code: 0, stdout: '', stderr: '' }, start = { code: 0, stdout: 'cid\n', stderr: '' }, scan = { code: 0, stdout: 'REPORT', stderr: '' }, log = [], sshCalls = [], docker = [] } = {}) {
+  build = { code: 0, stdout: '', stderr: '' }, start = { code: 0, stdout: 'cid\n', stderr: '' }, scan = { code: 0, stdout: 'REPORT', stderr: '' }, log = [], sshCalls = [], docker = [],
+  // The Codespace's Docker: which isolated networks it can make ('isolated' = gateway_mode_ipv4, 'legacy' = inhibit_ipv4),
+  // and what the egress proxy's log says.
+  networkCreate = () => ({ code: 0, stdout: '', stderr: '' }), networkInspect = () => 'true false [{"Subnet":"172.30.0.0/16"}]\n', proxyLog = 'git-bouncer-proxy listening 3128\n' } = {}) {
   let built = false
+  let mode = null
   return withConfig(async (cmd, args, o = {}) => {
     if (args[1] === 'create') return { code: 0, stdout: 'locked-xyz\n', stderr: '' }
     if (args[0] === 'api') return { code: 0, stdout: 'Available\n', stderr: '' }
@@ -338,9 +342,11 @@ function scanExec({ setup = { code: 0, stdout: 'BOUNCER-HOME=/var/cs-home\n', st
     if (a[0] === 'image') return built ? ok(`${IMAGE}\t2026-12-01T10:00:00Z\n`) : { code: 1, stdout: '', stderr: 'No such image' }
     if (a[0] === 'build') { if (build.code === 0) built = true; return build }
     if (a[0] === 'run') return runName.endsWith('-proxy') ? ok('pid\n') : start
-    if (a[0] === 'network') return a[1] === 'inspect' ? ok('true false [{"Subnet":"172.30.0.0/16"}]\n') : ok()
+    if (a[0] === 'network' && a[1] === 'create') { mode = a.includes('com.docker.network.bridge.inhibit_ipv4=true') ? 'legacy' : 'isolated'; return networkCreate(mode) }
+    if (a[0] === 'network' && a[1] === 'inspect') return ok(networkInspect(mode))
+    if (a[0] === 'network') return ok()
     if (a[0] === 'inspect') return ok(`${JSON.stringify({ bridge: { IPAddress: '172.17.0.5' }, [a.at(-1).replace(/-proxy$/, '-net')]: { IPAddress: '172.30.0.2' } })}\n`)
-    if (a[0] === 'exec' && a.includes('/tmp/egress.log')) return ok('git-bouncer-proxy listening 3128\n')
+    if (a[0] === 'exec' && a.includes('/tmp/egress.log')) return ok(proxyLog)
     if (a[0] === 'exec' && a.some(x => x.startsWith('/work/repo/'))) return ok('{"name":"x"}')
     if (a[0] === 'exec') { if (o.onStderr && scan.stderr) o.onStderr(scan.stderr); return scan }
     return ok()
@@ -590,4 +596,64 @@ test('the scanner\'s progress is shown, but not the Docker client\'s complaint a
   await createCodespaceRuntime({ exec: scanExec({ scan: { code: 0, stdout: 'REPORT', stderr } }), onLog: s => logs.push(s) }).scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) })
   assert.ok(logs.some(l => l.includes('[scanner] content checks')), logs.join('|'))
   assert.ok(!logs.some(l => /Error loading config file/.test(l)), logs.join('|'))
+})
+
+// --- The egress allowlist, in the Codespace as locally (THREAT_MODEL T11) ---
+
+test('the Codespaces scan uses the egress allowlist: its own isolated network, checked first, the proxy, and the sandbox on that network only', async () => {
+  const docker = []
+  const url = 'https://github.com/a/b.git'
+  const r = await createCodespaceRuntime({ exec: scanExec({ docker }) }).scan({ url, nonce: 'f'.repeat(32) })
+  const { name, network, proxy } = { ...r.session.container, proxy: `${r.session.container.name}-proxy` }
+  assert.equal(network, `${name}-net`)
+  const at = pred => { const i = docker.findIndex(pred); assert.ok(i >= 0, 'missing step'); return i }
+  const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i])
+  const order = [
+    at(d => same(d.args, networkCreateArgs('docker', network))),
+    at(d => same(d.args, ['network', 'inspect', '--format', NETWORK_INSPECT_FORMAT.docker, network])),
+    at(d => same(d.args, proxyRunArgs({ name: proxy, image: IMAGE, allow: egressAllowlist(url), engine: 'docker' }))),
+    at(d => same(d.args, ['network', 'connect', network, proxy])),
+    at(d => same(d.args, runArgs({ name, image: IMAGE, network }))),
+    at(d => d.args[0] === 'exec' && d.args.includes(SCANNER_NODE)),
+    at(d => same(d.args, ['rm', '--force', proxy])),
+  ]
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'in this order')
+  const sandbox = docker.find(d => same(d.args, runArgs({ name, image: IMAGE, network })))
+  assert.deepEqual(sandbox.args.slice(sandbox.args.indexOf('--network'), sandbox.args.indexOf('--network') + 4), ['--network', network, '--dns', SANDBOX_DNS])
+  assert.ok(!sandbox.args.includes('bridge'), 'never on the default network')
+  const scan = docker.find(d => d.args[0] === 'exec' && d.args.includes(SCANNER_NODE))
+  assert.equal(scan.args[scan.args.indexOf('--proxy') + 1], 'http://172.30.0.2:3128')
+  assert.equal(r.session.container.proxy, null, 'the proxy is gone once the scanner has finished')
+  assert.deepEqual(r.egress, { ready: true, allowed: [], refused: [], limited: false })
+})
+
+test('a Codespace whose Docker cannot isolate the sandbox\'s network is never scanned in: the scan fails closed and the Codespace is deleted', async () => {
+  for (const [label, answers] of [
+    ['the bridge keeps an address either way', { networkInspect: () => 'true false [{"Subnet":"172.30.0.0/16","Gateway":"172.30.0.1"}]\n' }],
+    ['not internal', { networkInspect: () => 'false false [{"Subnet":"172.30.0.0/16"}]\n' }],
+    ['neither option is supported', { networkCreate: () => ({ code: 1, stdout: '', stderr: 'Error response from daemon: invalid option' }) }],
+  ]) {
+    const docker = []
+    const log = []
+    await assert.rejects(createCodespaceRuntime({ exec: scanExec({ ...answers, docker, log }) }).scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) }),
+      e => /could not create an isolated network for the sandbox/.test(e.message) && e.discardSandbox === true && e.session?.name === 'locked-xyz', label)
+    const creates = docker.filter(d => d.args[0] === 'network' && d.args[1] === 'create')
+    assert.equal(creates.length, 2, `${label}: gateway_mode_ipv4=isolated, then inhibit_ipv4`)
+    assert.ok(creates[0].args.includes('com.docker.network.bridge.gateway_mode_ipv4=isolated') && creates[1].args.includes('com.docker.network.bridge.inhibit_ipv4=true'), label)
+    assert.ok(!docker.some(d => d.args[0] === 'run'), `${label}: neither the proxy nor the sandbox started`)
+    assert.ok(!docker.some(d => d.args.includes(SCANNER_NODE)), `${label}: nothing scanned`)
+  }
+  // An older Docker that only knows inhibit_ipv4 is fine: that network is checked and used.
+  const docker = []
+  const r = await createCodespaceRuntime({ exec: scanExec({ docker, networkCreate: m => (m === 'isolated' ? { code: 1, stdout: '', stderr: 'invalid option' } : { code: 0, stdout: '', stderr: '' }) }) })
+    .scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) })
+  assert.equal(r.exitCode, 0)
+  assert.ok(docker.some(d => d.args[0] === 'network' && d.args.includes('com.docker.network.bridge.inhibit_ipv4=true')))
+})
+
+test('what the Codespace sandbox\'s proxy allowed and refused comes back with the result', async () => {
+  const proxyLog = ['git-bouncer-proxy listening 3128', 'git-bouncer-proxy allowed github.com', 'git-bouncer-proxy refused not-allowed example.org:443', 'git-bouncer-proxy refused ip-literal 169.254.169.254:80', ''].join('\n')
+  const r = await createCodespaceRuntime({ exec: scanExec({ proxyLog }) }).scan({ url: 'https://github.com/a/b.git', nonce: 'f'.repeat(32) })
+  assert.deepEqual(r.egress.allowed, ['github.com'])
+  assert.deepEqual(r.egress.refused, [{ reason: 'not-allowed', target: 'example.org:443' }, { reason: 'ip-literal', target: '169.254.169.254:80' }])
 })

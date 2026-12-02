@@ -151,3 +151,11 @@ test('a lockdown found lost while reading back from the Codespace makes the resu
   assert.match(r.err, /The Codespace is not kept: the Codespace's own GitHub token or sudo was no longer locked away/)
   assert.match(r.err, /did not complete|no longer locked away/)
 })
+
+test('what the Codespace sandbox\'s proxy refused is printed, as for a local sandbox', async () => {
+  const log = []
+  const egress = { ready: true, allowed: ['github.com'], refused: [{ reason: 'not-allowed', target: 'example.org:443' }], limited: false }
+  const r = await runCodespace(['scan', 'owner/repo', '--no-snyk', '--runtime', 'codespace'], { runtime: codespaceStub({ log, result: { egress } }), log })
+  assert.match(r.err, /network allowlist refused 1 connection\(s\): not-allowed example\.org:443/)
+  assert.deepEqual(log, ['scan', 'destroy cs-xyz'])
+})
