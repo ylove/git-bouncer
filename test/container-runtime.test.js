@@ -116,3 +116,14 @@ test('ssh into the Codespace sends no SetEnv from the user\'s config', () => {
   const at = SSH_OPTIONS.indexOf('SetEnv=GIT_BOUNCER=1')
   assert.ok(at > 0 && SSH_OPTIONS[at - 1] === '-o')
 })
+
+test('the build context and its log line can be set (the Codespaces runtime builds from its copy of the sandbox folder)', async () => {
+  const fresh = engine()
+  const said = []
+  assert.equal(await createContainerRuntime('docker', { exec: fresh.exec, now: () => NOW, onLog: s => said.push(s), buildContext: '/var/cs-home/bouncer/sandbox', buildNote: 'building over there' }).ensureImage('1.1.2'), ID2)
+  assert.equal(fresh.builds()[0].at(-1), '/var/cs-home/bouncer/sandbox')
+  assert.ok(said.includes('building over there'))
+  const local = engine()
+  await createContainerRuntime('docker', { exec: local.exec, now: () => NOW }).ensureImage('1.1.2')
+  assert.match(local.builds()[0].at(-1), /sandbox[\\/]?$/, 'locally, the packaged sandbox folder')
+})

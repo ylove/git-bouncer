@@ -223,9 +223,11 @@ export function parseImageDate(text) {
 
 /**
  * @param {'docker'|'podman'} engine
- * @param {{exec?: typeof run, onLog?: (s: string) => void, now?: () => number, retryMs?: number, pollMs?: number}} [opts]
+ * @param {{exec?: typeof run, onLog?: (s: string) => void, now?: () => number, retryMs?: number, pollMs?: number, buildContext?: string, buildNote?: string}} [opts]
+ *   exec: runs the engine's CLI (tests; the Codespaces runtime sends it over ssh to a Docker inside the Codespace)
+ *   buildContext: where the engine finds the sandbox folder to build from (a copy of SANDBOX_DIR, same files)
  */
-export function createContainerRuntime(engine, { exec = run, onLog = () => {}, retryMs = 500, pollMs = 250, now = Date.now } = {}) {
+export function createContainerRuntime(engine, { exec = run, onLog = () => {}, retryMs = 500, pollMs = 250, now = Date.now, buildContext = SANDBOX_DIR, buildNote = 'Building the sandbox image (first run only, about a minute)...' } = {}) {
   if (engine !== 'docker' && engine !== 'podman') throw new Error(`unknown engine ${engine}`)
   // The engine is found once, on trusted PATH entries only (never the current folder or node_modules).
   let bin = exec === run ? undefined : engine // a replaced exec (tests) needs no real program
@@ -267,7 +269,7 @@ export function createContainerRuntime(engine, { exec = run, onLog = () => {}, r
       const have = await this.imageInfo(version)
       const { tag } = have
       if (have.id && !have.stale) return have.id
-      const build = extra => cli(['build', ...extra, '--tag', tag, '--label', LABEL, SANDBOX_DIR], { timeoutMs: 20 * 60_000, onStderr: s => onLog(s.trimEnd()) })
+      const build = extra => cli(['build', ...extra, '--tag', tag, '--label', LABEL, buildContext], { timeoutMs: 20 * 60_000, onStderr: s => onLog(s.trimEnd()) })
       if (have.id) {
         // Built more than IMAGE_MAX_AGE_DAYS ago: build it again from scratch so its packages are current.
         // If that can't be done right now (no network), the image that is there is still used.
@@ -278,7 +280,7 @@ export function createContainerRuntime(engine, { exec = run, onLog = () => {}, r
         onLog('Could not rebuild the sandbox image now; using the existing one.')
         return have.id
       }
-      onLog('Building the sandbox image (first run only, about a minute)...')
+      onLog(buildNote)
       const b = await build([])
       if (b.code !== 0) throw new Error(`could not build the sandbox image: ${(b.stderr || b.stdout).trim().split('\n').slice(-3).join(' ')}`)
       const built = await this.imageInfo(version)
