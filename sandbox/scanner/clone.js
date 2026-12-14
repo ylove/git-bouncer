@@ -270,7 +270,7 @@ export function linkResolver(entries, links) {
  * repo: `package.json -> tools/manifest.json` makes npm read tools/manifest.json. So each in-repo link
  * is replaced with a copy of what it points to, and the scanner checks what your tools would really see.
  */
-async function symlinkChecks(dir, entries, links, findings) {
+async function symlinkChecks(dir, entries, links, findings, aliases) {
   const resolver = linkResolver(entries, links)
   const unresolved = (link, why) => findings.add({
     id: 'GIT-SYMLINK-UNRESOLVED', severity: 'medium', file: link.file, evidence: `-> ${link.target ?? '(unreadable)'}`.slice(0, 200),
@@ -385,6 +385,7 @@ async function symlinkChecks(dir, entries, links, findings) {
         await cp(src, dest, { recursive: true })
         copiedFiles += count
       }
+      aliases.set(link.file, plan.real)
       done++
     } catch (e) {
       unresolved(link, `copying its target failed (${String(e?.code || e?.message || e).slice(0, 60)})`)
@@ -413,7 +414,7 @@ async function countFiles(dir, limit) {
  * Git-level checks on the checked-out tree (symlinks, submodules, case collisions, .git lookalikes).
  * Uses the index, because with core.symlinks=false the working tree shows links as plain files.
  */
-export async function gitChecks(dir, findings) {
+export async function gitChecks(dir, findings, aliases = new Map()) {
   const ls = await git(['ls-files', '-s', '-z'], dir)
   // Every check below works from this listing, so a failed or cut-off listing is a coverage gap, not
   // a clean result.
@@ -444,7 +445,7 @@ export async function gitChecks(dir, findings) {
       id: 'GIT-SYMLINKS', severity: 'info', title: `${links.length} symlink(s) in the repository`,
       detail: 'Symlinks were checked out as plain files inside the sandbox. Ones pointing outside the repo are flagged; ones inside it are resolved, step by step the way your OS does, so their targets are scanned where your tools would read them.',
     })
-    await symlinkChecks(dir, entries, links, findings)
+    await symlinkChecks(dir, entries, links, findings, aliases)
   }
 
   // Path components git itself treats specially (folded, so invisible or case variants count too).
