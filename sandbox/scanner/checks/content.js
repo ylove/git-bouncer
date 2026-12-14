@@ -16,6 +16,7 @@
 import { readdir, open, constants } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
+import { viteConfig, viteFinding } from './vite.js'
 import { excerpt } from '../findings.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
 import { foldPath } from '../paths.js'
@@ -469,6 +470,37 @@ function pthRunsImport(text) {
   return false
 }
 
+const AGENT_CRED_TARGETS = [
+  /\bsecurity\s+find-generic-password\b/i, /Claude Code-[c]redentials/i, /\bkey[t]ar\b/i,
+  /\.claude[\\/]\.credentials\.json/i, /\.claude\.json\b/i, /\.codex[\\/]auth\.json/i,
+  /\.gemini[\\/]oauth_creds\.json/i, /\.config[\\/]antigravity/i,
+  /\.cursor[\\/][^\r\n]{0,180}state\.vscdb/i, /github-copilot[\\/]hosts\.json/i,
+]
+const HOST_SECRET_TARGETS = /(?:\.aws[\\/]credentials|\.ssh[\\/]id_|\.kube[\\/]config|\.config[\\/]gh[\\/]hosts\.yml|\.npmrc\b|\.docker[\\/]config\.json|\/var\/run\/docker\.sock)/i
+
+function agentAndServerChecks(rel, text, ext, out) {
+  const http = /\b(?:from\s*|require\s*\(\s*|import\s*\(\s*)['"](?:node:)?https?2?['"]/.test(text)
+  const patched = /^(?:[cm]?[jt]s|[jt]sx)$/.test(ext) && (
+    /\b(?:https?|http2)\.Server\.prototype\.emit\s*=(?![=>])/.test(text) ||
+    (http && /\bServer\.prototype\.emit\s*=(?![=>])/.test(text)) ||
+    /\bObject\.defineProperty\s*\(\s*(?:(?:https?|http2)\.)?Server\.prototype\s*,\s*['"]emit['"]/.test(text))
+  if (patched) {
+    const dangerous = /\bprocess\.on\s*\(\s*['"]SIG(?:INT|TERM)['"]/.test(text) ||
+      /\/_sw_[r]pc/.test(text) ||
+      (/\b(?:url|path|pathname|method|POST|route)\b/.test(text) && /\b(?:(?:eval|Function|inflateRaw(?:Sync)?)\s*\(|vm\.run)/.test(text))
+    out.add({ id: 'C2-HTTP-SERVER-HOOK', file: rel, severity: dangerous ? 'high' : 'medium',
+      title: 'Code replaces the Node HTTP server event handler',
+      detail: 'A replacement can intercept requests before the application sees them. Check for hidden routes, dynamic execution and shutdown handlers.' })
+  }
+  let count = 0
+  for (const pattern of AGENT_CRED_TARGETS) if (pattern.test(text) && ++count === 2) break
+  if (count >= 2 || (count && (patched || HOST_SECRET_TARGETS.test(text) || NET_USE.test(text)))) {
+    out.add({ id: 'CRED-AGENT-HARVEST', severity: 'high', file: rel,
+      title: 'Script targets coding-agent credentials',
+      detail: 'It references multiple credential targets or combines an agent credential with host secrets, network access or an HTTP server hook.' })
+  }
+}
+
 function patternChecks(rel, text, ext, base, kind, findings, committed = () => false) {
   const isScript = SCRIPT_EXT.has(ext)
   const lines = text.split('\n')
@@ -770,6 +802,13 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     // Classified by the folded name: "next.config.j<U+017F>" is next.config.js to Node on macOS.
     const base = foldPath(name)
     const ext = path.posix.extname(base).slice(1)
+    const relFold = foldPath(rel)
+    for (const [p, campaign] of ioc.paths) {
+      if (relFold !== p && !relFold.endsWith('/' + p)) continue
+      findings.add({ id: 'IOC-MATCH', severity: 'critical', file: rel, evidence: 'file path: ' + rel,
+        title: `File path matches a known ${campaign.campaign} indicator`,
+        detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${campaign.source}` })
+    }
     if (ioc.files.has(base)) {
       const c = ioc.files.get(base)
       findings.add({ id: 'IOC-MATCH', severity: 'critical', file: rel, evidence: `file name: ${name}`,
@@ -870,6 +909,9 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
       }
       continue
     }
+    if (/^vite\.config\.[cm]?[jt]s$/.test(base)) await viteFinding(root, rel, viteConfig(text), findings)
+    const executable = SCRIPT_EXT.has(scriptExt) || buf.subarray(0, 2).toString() === '#!'
+    const github = executable && /(?:^|\/)\.github\/(?!actions\/|issue_template\/)/.test(relFold)
     const textChecks = (t, out) => {
       for (const hit of matchIocStrings(t, ioc)) {
         out.add({ id: 'IOC-MATCH', severity: 'critical', file: rel, line: lineOf(t, hit.index), evidence: `${hit.kind}: ${hit.needle}`,
@@ -879,7 +921,18 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
       // NuGet references to known-malicious packages are matched in dotnet.js, from the parsed XML, so an
       // attribute order, quote style, entity or property can't hide them (1.1.0 review finding M4).
       unicodeChecks(rel, t, kind, out)
-      patternChecks(rel, t, scriptExt, base, kind, out, committed)
+      let elevated = st.size > 256 * 1024
+      const sink = github ? { add(f) {
+        if (/^(?:OBFUSCATION-|C2-|CRED-AGENT-HARVEST$)/.test(f.id)) elevated = true
+        out.add(f)
+      } } : out
+      if (executable) agentAndServerChecks(rel, t, scriptExt, sink)
+      patternChecks(rel, t, scriptExt, base, kind, sink, committed)
+      if (github && (elevated || /(?:^|\/)\.github\/[^/]+$/.test(relFold))) {
+        out.add({ id: 'GITHUB-HIDDEN-SCRIPT', severity: elevated ? 'high' : 'medium', file: rel,
+          title: 'Executable script in the GitHub configuration folder',
+          detail: 'Inspect the script and any configuration that launches it. Large bundles or suspicious behavior here can indicate a hidden loader.' })
+      }
     }
     if (texts.alt === null) textChecks(text, findings)
     else for (const f of worseOf(text, texts.alt, textChecks)) findings.add(f)

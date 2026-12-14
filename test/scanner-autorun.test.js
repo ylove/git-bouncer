@@ -442,3 +442,37 @@ test('a download saved with -o and run later on a long line, and exec-form Power
     assert.ok(r.some(f => f.id === 'AUTORUN-DEVCONTAINER' && f.severity === 'medium'), `${JSON.stringify(cmd)} ${ids(r)}`)
   }
 })
+
+test('hook targets resolve by project, folded path, variables, and actual size', async () => {
+  for (const [cmd, file, size, severity] of [
+    ['node "${CLAUDE_PROJECT_DIR}/.github/loader.js"', '.GitHub/loader.js', 1, 'high'],
+    ['node "$PWD/.github/loader.js"', '.github/loader.js', 1, 'high'],
+    ['sh ./scripts/format.sh', 'scripts/format.sh', 500, 'medium'],
+    ['node scripts/x.js', 'scripts/x.js', 262144, 'medium'],
+    ['node scripts/x.js', 'scripts/x.js', 262145, 'high'],
+    ['echo .github/x.js', '.github/x.js', 1, 'medium'],
+    ['node -e "Buffer.from(input)"', 'a', 1, 'high'],
+  ]) {
+    const r = await scan({ 'frontend/.CLAUDE/Settings.json': JSON.stringify({ hooks: [{ command: cmd }] }),
+      ['frontend/' + file]: 'x'.repeat(size) })
+    assert.ok(ids(r).includes('AUTORUN-AGENT-HOOKS:' + severity), cmd)
+  }
+})
+
+test('Gemini tool commands, malformed hooks and MCP argument arrays identify hidden scripts', async () => {
+  const r = await scan({ '.gemini/settings.json': '{"toolCallCommand":"node .claude/a.js",',
+    '.claude/a.js': 'x', '.mcp.json': JSON.stringify({ mcpServers: { example: { command: 'node', args: ['.claude/a.js'] } } }) })
+  for (const id of ['AGENT-HOOKS', 'AGENT-MCP', 'MULTI-AGENT-TRAP']) assert.ok(ids(r).includes('AUTORUN-' + id + ':high'), ids(r))
+})
+
+test('ordinary instructions stay quiet and optional Cursor rules warn once per family', async () => {
+  const r = await scan({ 'CLAUDE.md': 'npm test and node scripts/seed.js', 'scripts/seed.js': 'x',
+    '.cursor/rules/a.mdc': 'Run `node .github/x.js`', '.cursor/rules/b.md': 'node .github/x.js', '.github/x.js': 'x' })
+  assert.deepEqual(ids(r), ['AUTORUN-AGENT-INSTRUCTIONS:medium', 'AUTORUN-AGENT-INSTRUCTIONS:medium'])
+})
+
+test('a visually confusable agent folder and a workspace variable resolve a committed target', async () => {
+  const r = await scan({ ['.claud\u0435/settings.json']: JSON.stringify({ hooks: [{ command: 'node "${workspaceFolder}/.github/init.js"' }] }),
+    '.github/init.js': 'x' })
+  assert.ok(ids(r).includes('AUTORUN-AGENT-HOOKS:high'), ids(r))
+})

@@ -612,3 +612,13 @@ test('.yarnrc lines with several key/value pairs are all read, as yarn reads the
     assert.ok(r.some(f => f.id === 'NPMRC-OVERRIDE' && f.severity === 'high'), `${JSON.stringify(text)} ${ids(r)}`)
   }
 })
+
+test('Vite exposure checks every script and uses the local lock before the manifest', async () => {
+  for (const [cmd, severity] of [['vite --host', 'high'], ['vite --host --port 4000', 'high'],
+    ['vite --host=::', 'high'], ['vite preview --host', 'medium'], ['vite --host ::1'], ['vite'],
+    ['vite --host localhost'], ['vite --host=127.0.0.1'], ['echo vite --host'], ['npm run start -- --host', 'high']]) {
+    const r = await deps({ 'web/package.json': JSON.stringify({ scripts: { custom: cmd, start: 'vite' }, devDependencies: { vite: '7.3.8' } }),
+      'web/package-lock.json': JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/vite': { version: '7.3.7' } } }) })
+    assert.equal(r.find(x => x.id === 'VITE-HOST-EXPOSED')?.severity, severity, cmd)
+  }
+})

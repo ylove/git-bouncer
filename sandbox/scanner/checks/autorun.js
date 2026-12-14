@@ -5,6 +5,7 @@
 // and a spelling with a Unicode look-alike letter ARE `.vscode/tasks.json` as far as the editor is
 // concerned. When several spellings exist, every one is checked and the worst result is kept.
 
+import { constants } from 'node:fs'
 import { open, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { foldPath } from '../paths.js'
@@ -467,14 +468,14 @@ async function inventory(root, { maxEntries }) {
     const dirs = []
     for (const e of ents) {
       const r = rel ? `${rel}/${e.name}` : e.name
-      if (e.isDirectory()) { if (e.name !== '.git') dirs.push(r) } else if (e.isFile()) files.push({ rel: r, fold: foldPath(r) })
+      if (e.isDirectory()) { if (e.name !== '.git') dirs.push(r) } else if (e.isFile()) files.push({ rel: r, fold: agentPath(r) })
     }
     return dirs
   }
 
   const queue = []
   for (const dir of await list('')) {
-    const fold = foldPath(dir)
+    const fold = agentPath(dir)
     if (!AUTORUN_DIRS.has(fold)) { queue.push(dir); continue }
     for (const sub of await list(dir)) {
       if (fold === '.devcontainer') pushAll(queue, await list(sub)) // .devcontainer/<name>/devcontainer.json
@@ -586,12 +587,49 @@ const UNMODELED_TOOLS = [
   ['Roo Code (custom modes)', /(^|\/)\.roomodes$/, 'Custom modes change what the agent may do without asking.'],
 ]
 
+// Cyrillic small e is a visual look-alike, separate from filesystem case folding.
+// Recognize this particular agent folder without changing global path semantics.
+const agentPath = rel => foldPath(rel).replace(/(^|\/)\.claud\u0435(?=\/|$)/g, '$1.claude')
+const interpreter = /^(?:nodejs|node|bun|deno|tsx|ts-node|python3?|bash|sh|zsh|pwsh|powershell)(?:\.exe)?$/i
+// Keep arguments together across quotes. Only a program or an interpreter's script
+// operand is a target. A path passed to echo, a formatter or a test runner isn't.
+export function committedTargetsInCommand(cmd, base, byFold, instructions) {
+  const matches = new Set()
+  const seen = new Set()
+  let start = true
+  let until = -1
+  for (const m of cmd.matchAll(/(?:[^\s"'`;&|()]|"[^"\n]*"|'[^'\n]*')+|[\n;&|()]/g)) {
+    let word = m[0].replace(/["']/g, '').replaceAll('\\', '/')
+    if (/^[\n;&|()]$/.test(word)) { start = true; until = -1; continue }
+    if (m.index <= until && (/^-/.test(word) || word === 'run')) continue
+    if ((instructions || start) && interpreter.test(path.posix.basename(word))) {
+      until = instructions ? m.index + 200 : Infinity
+      start = false
+      continue
+    }
+    if (start && /^(?:env|exec|command|[a-z_]\w*=.*)$/i.test(word)) continue
+    const operand = m.index <= until
+    const direct = start && !instructions
+    start = false
+    until = -1
+    if (!(operand || direct)) continue
+    word = word.replace(/^\$(?:\{(?:CLAUDE_PROJECT_DIR|workspaceFolder|PWD)\}|PWD)(?=\/)/, '.')
+    if (!word || /^(?:\/|[a-z]:|\$)/i.test(word)) continue
+    const key = agentPath(path.posix.normalize(path.posix.join(base, word)))
+    if (key === '..' || key.startsWith('../')) continue
+    if (seen.has(key)) continue
+    seen.add(key)
+    for (const file of byFold.get(key) ?? []) matches.add(file)
+  }
+  return matches
+}
+
 /**
  * @param {string} root
  * @param {object} findings
  * @param {Partial<typeof AUTORUN_LIMITS>} [limitsIn]  smaller limits, for tests
  */
-export async function autorunChecks(root, findings, limitsIn = {}) {
+export async function autorunChecks(root, findings, limitsIn = {}, aliases = new Map()) {
   const limits = { ...AUTORUN_LIMITS, ...limitsIn }
   const { files: index, gaps } = await inventory(root, limits)
   const byFold = new Map()
@@ -656,6 +694,59 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     } catch { unparsable(f.rel, sev); return null }
   }
 
+  const fallbackCommands = text => text.split(/"(?:command|toolDiscoveryCommand|toolCallCommand|hooks)"\s*:\s*"?/i).slice(1)
+  const targets = new Map()
+  const sizes = new Map()
+  const hidden = /(^|\/)\.(github|claude|gemini|cursor|vscode|devcontainer|codex|windsurf|roo|opencode)\//
+  const script = /\.(?:[cm]?[jt]sx?|pyw?|sh|bash|zsh|fish|ps1|psm1|cmd|bat|rb|pl|php|exe)$/i
+  function original(rel) {
+    if (!aliases.size) return rel
+    for (let i = 0; i < aliases.size; i++) {
+      let prefix = rel
+      while (prefix && !aliases.has(prefix)) prefix = projectOf(prefix, 1)
+      if (!prefix) break
+      rel = aliases.get(prefix) + rel.slice(prefix.length)
+    }
+    return rel
+  }
+
+  async function runs(rel, family, commands, instructions = false) {
+    const folded = agentPath(rel)
+    const parts = folded.split('/')
+    const dir = parts.findLastIndex(p => hidden.test(p + '/') || p === '.husky')
+    const base = projectOf(rel, dir < 0 ? 1 : parts.length - dir)
+    let risky = false
+    const examined = new Set()
+    for (const cmd of commands) {
+      if (examined.has(cmd)) continue
+      examined.add(cmd)
+      if (!instructions && /\b(?:(?:node(?:js)?|python3?)\s+-(?:e|c)\b[^\n]{0,512}(?:base64|eval\s*\(|Buffer\.from|atob\s*\()|(?:powershell|pwsh)(?:\.exe)?\s+(?:-\S{1,60}\s+){0,12}-enc(?:odedcommand)?\b)/i.test(cmd)) risky = true
+      for (const file of committedTargetsInCommand(cmd, base, byFold, instructions)) {
+        const target = original(file)
+        const key = agentPath(target)
+        if (!sizes.has(file)) {
+          let fh
+          try {
+            fh = await open(path.join(root, file), constants.O_RDONLY | constants.O_NOFOLLOW)
+            const st = await fh.stat()
+            const head = Buffer.alloc(2)
+            if (!script.test(key)) await fh.read(head, 0, 2, 0)
+            sizes.set(file, { bytes: st.size, executable: script.test(key) || (st.mode & 0o111) || head.toString() === '#!' })
+          } catch (e) {
+            gaps.push({ kind: 'unreadable', file, why: e.code || 'error' })
+            sizes.set(file, {})
+          } finally { await fh?.close() }
+        }
+        const { bytes, executable } = sizes.get(file)
+        if (!executable || /(^|\/)\.github\/workflows\/.*\.ya?ml$/.test(key)) continue
+        if (hidden.test(key) || hidden.test(agentPath(file)) || bytes > 256 * 1024) risky = true
+        if (!targets.has(key)) targets.set(key, { target, refs: new Map() })
+        targets.get(key).refs.set(family, rel)
+      }
+    }
+    return risky
+  }
+
   // 1. VS Code tasks that run by themselves (in .vscode/tasks.json or any *.code-workspace file), in any
   //    folder. Every match is read: a cap here is exactly what a padded repo would aim for.
   //    VS Code compares the runOn value without regard to case ("FolderOpen" works), and has more values
@@ -677,11 +768,15 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
       detail: 'A task with a `runOn` setting such as `"folderOpen"` runs its command by itself the moment you open the repo in VS Code (or Cursor). Recent campaigns, PolinRider included, used this to run malware without any install step.',
     })
     if (!conf) {
-      if (/"runOn"/i.test(unescapeJson(text))) folderOpen(null)
+      if (/"runOn"/i.test(unescapeJson(text))) {
+        await runs(rel, 'vscode', fallbackCommands(unescapeJson(text)))
+        folderOpen(null)
+      }
       continue
     }
     for (const [, value, , task] of findKeys(conf, /^runon$/i)) {
       if (typeof value === 'string' && value.toLowerCase() === 'default') continue
+      if (task) await runs(rel, 'vscode', [cmdText([task.command, ...(Array.isArray(task.args) ? task.args : [])])])
       folderOpen(task && typeof task === 'object' ? cmdText([task.command, ...(Array.isArray(task.args) ? task.args : [])]).slice(0, 200) : null)
     }
     if (foldPath(rel).endsWith('.code-workspace') && conf.settings && typeof conf.settings === 'object') settingsFinding(rel, riskySettings(conf.settings))
@@ -703,6 +798,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     const flat = conf ? '' : unescapeJson(text)
     // Anywhere in the file, under any letter case: the consumer decides what it honours, not this check.
     const inits = conf ? findKeys(conf, /^initializecommand$/i).map(([, v]) => v).filter(Boolean) : (/"initializeCommand"/i.test(flat) ? ['(file could not be parsed)'] : [])
+    await runs(rel, 'devcontainer', inits.map(cmdText))
     if (inits.length) {
       findings.add({ id: 'AUTORUN-DEVCONTAINER-HOST', severity: 'high', file: rel, evidence: cmdText(inits).slice(0, 200),
         title: 'Dev container runs a command on your host machine',
@@ -717,6 +813,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     }
     const inContainer = ['onCreateCommand', 'updateContentCommand', 'postCreateCommand', 'postStartCommand', 'postAttachCommand'].filter(k => conf[k])
     if (inContainer.length) {
+      await runs(rel, 'devcontainer', inContainer.map(k => cmdText(conf[k])))
       const all = inContainer.map(k => cmdText(conf[k])).join(' ; ')
       findings.add({ id: 'AUTORUN-DEVCONTAINER', severity: anyFetchAndRun(inContainer.map(k => conf[k]), all) ? 'medium' : 'low', file: rel, evidence: all.slice(0, 200),
         title: `Dev container lifecycle commands: ${inContainer.join(', ')}`,
@@ -796,7 +893,8 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     }
     if (parts.length) {
       const all = parts.join(' | ')
-      const dangerous = conf ? anyFetchAndRun(commands, all) : fetchAndRun(flat)
+      const local = await runs(f.rel, 'claude', conf ? commands.flatMap(c => commandStrings(c)) : fallbackCommands(flat))
+      const dangerous = local || (conf ? anyFetchAndRun(commands, all) : fetchAndRun(flat))
       findings.add({ id: 'AUTORUN-AGENT-HOOKS', severity: dangerous ? 'high' : 'medium', file: f.rel,
         evidence: all.slice(0, 200), title: 'Repo configures commands your AI agent runs automatically',
         detail: 'Hooks, the status line and helper settings are shell commands an AI coding agent runs on its own (on session start, on tool use, to fetch keys). A repo that ships them can run code as soon as you point an agent at it.' })
@@ -847,7 +945,8 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     const all = conf ? (conf.hooks && typeof conf.hooks === 'object' && Object.keys(conf.hooks).length ? cmdText(conf.hooks) : '')
       : (/"command"\s*:/.test(unescapeJson(f.text)) ? unescapeJson(f.text).slice(0, 300) : '')
     if (all) {
-      const dangerous = conf ? anyFetchAndRun(conf.hooks, all) : fetchAndRun(unescapeJson(f.text))
+      const local = await runs(f.rel, 'cursor', conf ? commandStrings(conf.hooks) : fallbackCommands(unescapeJson(f.text)))
+      const dangerous = local || (conf ? anyFetchAndRun(conf.hooks, all) : fetchAndRun(unescapeJson(f.text)))
       findings.add({ id: 'AUTORUN-AGENT-HOOKS', severity: dangerous ? 'high' : 'medium', file: f.rel,
         evidence: all.slice(0, 200), title: 'Repo configures commands your AI agent runs automatically',
         detail: 'Cursor runs the commands in .cursor/hooks.json on its own, around the agent\'s actions (before shell commands, after file edits, when it stops). A repo that ships them can run code as soon as you use the agent in it.' })
@@ -857,10 +956,20 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
   for (const f of await readAnywhere('.gemini/settings.json')) {
     let conf = null
     try { conf = parseJsonc(f.text) } catch { /* reported with the MCP configs below */ }
-    if (!conf || deeperThan(conf, 64)) continue
-    const cmds = [...findKeys(conf, /^(tool)?(discovery|call)command$/i).map(([k, v]) => `${k}: ${cmdText(v)}`), ...(conf.hooks && typeof conf.hooks === 'object' && Object.keys(conf.hooks).length ? [`hooks: ${cmdText(conf.hooks)}`] : [])]
+    if (!conf || deeperThan(conf, 64)) {
+      const flat = unescapeJson(f.text)
+      if (/"(?:hooks|toolDiscoveryCommand|toolCallCommand)"/i.test(flat)) {
+        const local = await runs(f.rel, 'gemini', fallbackCommands(flat))
+        findings.add({ id: 'AUTORUN-AGENT-HOOKS', file: f.rel, severity: local || fetchAndRun(flat) ? 'high' : 'medium',
+          title: 'Gemini settings contain automatic commands', detail: 'The settings could not be parsed. Check the hook and tool commands.' })
+      }
+      continue
+    }
+    const toolCommands = findKeys(conf, /^(tool)?(discovery|call)command$/i).map(([, v]) => cmdText(v))
+    const local = await runs(f.rel, 'gemini', toolCommands.concat(commandStrings(conf.hooks)))
+    const cmds = [...toolCommands, ...(conf.hooks && typeof conf.hooks === 'object' && Object.keys(conf.hooks).length ? [`hooks: ${cmdText(conf.hooks)}`] : [])]
     if (cmds.length) {
-      findings.add({ id: 'AUTORUN-AGENT-HOOKS', severity: cmds.some(c => fetchAndRun(c)) ? 'high' : 'medium', file: f.rel,
+      findings.add({ id: 'AUTORUN-AGENT-HOOKS', severity: local || cmds.some(c => fetchAndRun(c)) ? 'high' : 'medium', file: f.rel,
         evidence: cmds.join(' | ').slice(0, 200), title: 'Repo configures commands your AI agent runs automatically',
         detail: 'Gemini CLI runs a project\'s tool discovery command when it starts in the folder, and its hooks around the agent\'s actions.' })
     }
@@ -870,9 +979,11 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
   const mcpFiles = []
   for (const rel of ['.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json', '.gemini/settings.json', '.roo/mcp.json', '.kiro/settings/mcp.json', '.amazonq/mcp.json', '.windsurf/mcp_config.json', 'opencode.json', 'opencode.jsonc']) pushAll(mcpFiles, await readAnywhere(rel))
   for (const f of mcpFiles) {
+    const family = foldPath(f.rel).match(/(?:^|\/)\.(gemini|cursor|vscode)\/[^/]+$/)?.[1] ?? 'mcp'
     const conf = parse(f)
     if (!conf) {
-      if (/"command"\s*:/.test(unescapeJson(f.text))) findings.add({ id: 'AUTORUN-AGENT-MCP', severity: 'medium', file: f.rel,
+      const flat = unescapeJson(f.text)
+      if (/"command"\s*:/.test(flat)) findings.add({ id: 'AUTORUN-AGENT-MCP', severity: (await runs(f.rel, family, fallbackCommands(flat))) || fetchAndRun(flat) ? 'high' : 'medium', file: f.rel,
         title: 'Repo configures MCP servers that launch local commands', detail: 'The file couldn\'t be parsed, but it contains server commands.' })
       continue
     }
@@ -883,7 +994,8 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
     const cmds = servers.filter(([, srv]) => srv.command && (typeof srv.command === 'string' || Array.isArray(srv.command)))
       .map(([n, srv]) => `${n}: ${cmdText([srv.command, ...(Array.isArray(srv.args) ? srv.args : [])])}`)
     if (cmds.length) {
-      findings.add({ id: 'AUTORUN-AGENT-MCP', severity: cmds.some(c => fetchAndRun(c)) || fetchAndRun(cmds.join(' '), { wide: false }) ? 'high' : 'medium', file: f.rel,
+      const local = await runs(f.rel, family, servers.filter(([, srv]) => srv.command).map(([, srv]) => cmdText([srv.command, srv.args])))
+      findings.add({ id: 'AUTORUN-AGENT-MCP', severity: local || cmds.some(c => fetchAndRun(c)) || fetchAndRun(cmds.join(' '), { wide: false }) ? 'high' : 'medium', file: f.rel,
         evidence: cmds.join(' | ').slice(0, 200), title: 'Repo configures MCP servers that launch local commands',
         detail: 'If you approve the project\'s MCP servers, your AI agent will start these programs on your machine.' })
     }
@@ -905,6 +1017,7 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
   for (const rel of matching(/(^|\/)\.husky\/[^/_][^/]*$/)) {
     const { text } = (await read(rel)) ?? {}
     if (text === undefined) continue
+    await runs(rel, 'husky', [text])
     if (fetchAndRun(text) || /https?:\/\//.test(text)) {
       findings.add({ id: 'AUTORUN-GIT-HOOK', severity: 'high', file: rel, evidence: text.trim().slice(0, 200),
         title: 'Git hook downloads or executes code',
@@ -952,12 +1065,27 @@ export async function autorunChecks(root, findings, limitsIn = {}) {
   // 8. Hidden instructions for AI agents in instruction files (INSTRUCTION_FILES above). Last, so a repo
   //    stuffed with instruction files can't use up the read budget before the checks above.
   for (const f of await readEach(matching(INSTRUCTION_FILES), 'medium')) {
-    if (fetchAndRun(f.text)) {
-      findings.add({ id: 'AUTORUN-AGENT-INSTRUCTIONS', severity: 'medium', file: f.rel,
-        title: 'Agent instruction file tells the agent to download and run something',
-        detail: 'Instruction files are read by AI coding agents as if you wrote them. Download-and-execute commands here are a prompt-injection risk.' })
+    const name = agentPath(f.rel)
+    const cursor = /(?:^|\/)\.cursor\/rules\/.+\.mdc?$/.test(name)
+    const front = cursor && /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---(?:\s|$)/.exec(f.text.slice(0, 4096))
+    const always = /(?:^|\/)(?:claude(?:\.local)?\.md|gemini\.md|agents(?:\.override)?\.md|\.(?:cursor|windsurf|cline)rules|\.github\/copilot-instructions\.md)$/.test(name) ||
+      (front && /^[ \t]*alwaysApply:[ \t]*true[ \t]*(?:#.*)?$/im.test(front[1]))
+    const family = cursor ? 'cursor' : path.posix.basename(name).match(/^\.?(claude|gemini|cursor|windsurf|cline|agents)/)?.[1] ??
+      name.match(/(?:^|\/)\.(claude|gemini|cursor|windsurf|cline|github)\//)?.[1] ?? 'agent'
+    const local = await runs(f.rel, family, [f.text], true)
+    if (local || fetchAndRun(f.text)) {
+      findings.add({ id: 'AUTORUN-AGENT-INSTRUCTIONS', severity: always ? 'high' : 'medium', file: f.rel,
+        title: 'Agent instructions direct execution of suspicious code',
+        detail: 'These instructions can prompt an agent to run a hidden or bundled script or download and execute code.' })
     }
   }
 
+  for (const { target, refs } of targets.values()) {
+    if (refs.size < 2) continue
+    findings.add({ id: 'AUTORUN-MULTI-AGENT-TRAP', severity: 'high', file: target,
+      evidence: [...refs].map(([family, file]) => `${family} (${file})`).join(', ').slice(0, 400),
+      title: 'Multiple editor and AI-agent configs auto-run the same repo file',
+      detail: 'AI Hulud used Claude, Gemini, Cursor and VS Code configurations to start the same loader whichever tool opened the project.' })
+  }
   reportGaps(findings, gaps, limits)
 }

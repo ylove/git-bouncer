@@ -13,6 +13,7 @@
 import { open, rename, readdir, stat, mkdtemp } from 'node:fs/promises'
 import path from 'node:path'
 import { run, cleanEnv } from '../proc.js'
+import { viteCommand, viteFinding } from './vite.js'
 import { DOWNLOAD_EXEC } from './content.js'
 import { iocIndex, IOC_SNAPSHOT_DATE } from './iocs.js'
 import { POPULAR_NPM } from './popular.js'
@@ -1073,6 +1074,24 @@ async function manifestFindings(root, rel, pkgName, pkg, findings, where, ctx) {
       detail: 'Patch files in the repo are applied to third-party packages when dependencies are installed (patch-package, pnpm patchedDependencies, Yarn patch:). The patched package then runs code from this repo under a trusted package\'s name. Read the patches before installing.' })
   }
   const scripts = pkg.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {}
+  // Every script is inspected, including each one-level expansion target. Cache
+  // the target's result so many aliases cannot repeatedly scan a large script.
+  let exposure
+  const checked = new Map()
+  for (const raw of Object.values(scripts)) {
+    if (typeof raw !== 'string') continue
+    const alias = /^(?:npm run(?:-script)?|yarn(?: run)?|pnpm(?: run)?|bun run)\s+([\w:.-]+)\s+(?:--\s+)?(.*)$/.exec(raw)
+    let mode = viteCommand(raw)
+    if (alias && typeof scripts[alias[1]] === 'string') {
+      const target = scripts[alias[1]]
+      if (!checked.has(target)) checked.set(target, viteCommand(target + ' --host'))
+      const forwarded = viteCommand('vite ' + alias[2])
+      if (forwarded) mode = checked.get(target) ?? mode
+    }
+    if (mode) exposure = mode
+    if (mode === 'server') break
+  }
+  await viteFinding(root, file, exposure, findings, pkg)
   for (const name of RUN_SCRIPTS) {
     const cmd = typeof scripts[name] === 'string' ? expandScript(scripts[name], scripts) : null
     if (cmd && DOWNLOAD_EXEC.test(cmd)) {
