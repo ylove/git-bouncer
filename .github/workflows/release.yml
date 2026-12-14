@@ -29,7 +29,7 @@ jobs:
     name: gate
     runs-on: ubuntu-latest
     permissions:
-      checks: read # read the tagged commit's check runs
+      actions: read # read the workflow runs and jobs of the tagged commit
     steps:
       - name: Every required check passed on the tagged commit
         env:
@@ -52,10 +52,18 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in $(seq 1 60); do
-            # The newest GitHub Actions run of each name, as "name<TAB>status<TAB>conclusion".
-            gh api --paginate "repos/$GH_REPO/commits/$GITHUB_SHA/check-runs?per_page=100" \
-              --jq '.check_runs[] | select(.app.slug == "github-actions") | [.name, .status, (.conclusion // ""), .started_at] | @tsv' \
-              | sort -t "$(printf '\t')" -k1,1 -k4,4r | awk -F '\t' '!seen[$1]++' > runs.tsv
+            # Only jobs of workflow runs started by the push of this commit to main count. A pull-request
+            # run on the same commit tests a different merge and must not stand in for them.
+            # The newest job of each name, as "name<TAB>status<TAB>conclusion".
+            gh api --paginate "repos/$GH_REPO/actions/runs?head_sha=$GITHUB_SHA&event=push&branch=main&per_page=100" \
+              --jq '.workflow_runs[] | select(.head_branch == "main" and .event == "push" and .head_sha == env.GITHUB_SHA) | .id' > run-ids.txt
+            : > jobs.tsv
+            while IFS= read -r id; do
+              [ -n "$id" ] || continue
+              gh api --paginate "repos/$GH_REPO/actions/runs/$id/jobs?filter=latest&per_page=100" \
+                --jq '.jobs[] | [.name, .status, (.conclusion // ""), (.started_at // "")] | @tsv' >> jobs.tsv
+            done < run-ids.txt
+            sort -t "$(printf '\t')" -k1,1 -k4,4r jobs.tsv | awk -F '\t' '!seen[$1]++' > runs.tsv
             waiting=0; failed=0
             while IFS= read -r name; do
               [ -n "$name" ] || continue
@@ -152,7 +160,9 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Create the GitHub release with the package and SBOM
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "./$(cat package-name.txt)" ./sbom.cdx.json
+        # A draft: it becomes public when the maintainer publishes it, after approving the staged version on
+        # npm (RELEASING.md). Until then nobody is offered a tarball that npm may never serve.
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes "./$(cat package-name.txt)" ./sbom.cdx.json
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

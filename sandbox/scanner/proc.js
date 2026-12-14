@@ -5,10 +5,43 @@
 // repository is ever passed as the command itself — only as data arguments after "--".
 
 import { spawn } from 'node:child_process'
+import http from 'node:http'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
 const MAX_OUTPUT = 32 * 1024 * 1024 // 32 MiB: npm/osv JSON for big trees can be large
+
+// The sandbox's egress proxy (http://<address>:<port>), when the host started one (--proxy). The local
+// runtime puts the sandbox on a network with no route out, so everything that goes online goes through it.
+let proxyUrl = null
+const PROXY_URL = /^http:\/\/(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]):[1-9][0-9]{0,4}$/
+
+/**
+ * Send this process's fetch() and every command started with cleanEnv() through the proxy at `url`.
+ * Only an IPv4 address and a port: the proxy is reached without DNS, which the sandbox doesn't have.
+ */
+export function useProxy(url, { setGlobalProxy } = {}) {
+  if (!PROXY_URL.test(url) || Number(url.slice(url.lastIndexOf(':') + 1)) > 65535) throw new Error('--proxy takes http://<IPv4 address>:<port>')
+  proxyUrl = url
+  // Node's own fetch: Node 24 (the sandbox image's) routes it through a proxy with setGlobalProxyFromEnv.
+  const set = setGlobalProxy ?? http.setGlobalProxyFromEnv
+  if (typeof set !== 'function') throw new Error('this Node.js cannot send fetch() through a proxy (http.setGlobalProxyFromEnv is missing)')
+  set({ HTTPS_PROXY: url, HTTP_PROXY: url })
+}
+
+/** The proxy settings every tool reads, or none. Kept in one place so git, npm, osv-scanner and Node agree. */
+function proxyEnv() {
+  if (!proxyUrl) return {}
+  return {
+    HTTPS_PROXY: proxyUrl, https_proxy: proxyUrl, HTTP_PROXY: proxyUrl, http_proxy: proxyUrl,
+    // npm reads its own settings first; its Sigstore look-ups (`npm audit signatures`) read HTTPS_PROXY.
+    npm_config_https_proxy: proxyUrl, npm_config_proxy: proxyUrl,
+    // Fewer parallel connections than npm's default, so a large install stays well inside the proxy's limit.
+    npm_config_maxsockets: '16',
+    // Nothing bypasses it (there is no other way out anyway); this also outranks a repo .npmrc's noproxy.
+    NO_PROXY: '', no_proxy: '', npm_config_noproxy: '',
+  }
+}
 
 /** A deliberately small environment: no tokens, no proxies we didn't choose, no user config. */
 export function cleanEnv(extra = {}) {
@@ -30,8 +63,10 @@ export function cleanEnv(extra = {}) {
     GIT_HTTP_LOW_SPEED_LIMIT: '1000',
     GIT_HTTP_LOW_SPEED_TIME: '60',
     // The same git hardening as clone.js, but through the environment, so it also applies to the
-    // git commands npm runs on its own when a dependency comes from a git repository.
-    ...gitConfigEnv(GIT_ENV_HARDENING),
+    // git commands npm runs on its own when a dependency comes from a git repository. With a proxy, git's
+    // http.proxy is set here too: a repo can't change it (its .git/config is written by the scanner).
+    ...gitConfigEnv(proxyUrl ? [...GIT_ENV_HARDENING, ['http.proxy', proxyUrl]] : GIT_ENV_HARDENING),
+    ...proxyEnv(),
     ...extra,
   }
 }

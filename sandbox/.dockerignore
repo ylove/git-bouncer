@@ -2,3 +2,4 @@
 !Dockerfile
 !osv-scanner.toml
 !scanner/**
+!proxy/**
