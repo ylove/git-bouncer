@@ -247,3 +247,9 @@ test('files named like Object properties (x.constructor, x.__proto__, x.toString
   const r = await scan({ 'a.constructor': 'x', 'b.__proto__': 'x', 'c.toString': 'x', 'd.hasOwnProperty': 'x' })
   assert.ok(Array.isArray(r))
 })
+
+test('campaign path matches only the folded hidden path, including in subprojects', async () => {
+  const r = await scan({ 'setup.js': '', 'a/.GitHub/ſetup.js': '', 'b.js': j('/_sw_', 'rpc') })
+  assert.deepEqual(r.filter(x => x.id === 'IOC-MATCH' && x.severity === 'critical').map(x => x.file).sort(),
+    ['a/.GitHub/ſetup.js', 'b.js'])
+})

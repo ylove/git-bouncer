@@ -19,9 +19,19 @@
 // or hidden: concatenate the two halves and you have the published indicator.
 const s = (a, b) => a + b
 
-export const IOC_SNAPSHOT_DATE = '2026-11-26'
+export const IOC_SNAPSHOT_DATE = '2026-12-14'
 
 export const IOCS = [
+  {
+    campaign: 'AI Hulud (coding-agent repo-poisoning worm)',
+    source: 'https://mlq.ai/news/ai-hulud-worm-planted-coding-agent-traps-in-400-github-repos-firm-says/ (Dec 2026, citing Air Security)',
+    paths: [s('.github/', 'setup.js')],
+  },
+  {
+    campaign: s('Vite CVE-2026-140097 /_sw_', 'rpc backdoor'),
+    source: 'https://thehackernews.com/2026/12/attackers-exploit-critical-vite-bug-to.html (Dec 2026, citing Lupovis, Unit 42)',
+    strings: [s('/_sw_', 'rpc')],
+  },
   {
     campaign: 'PolinRider (North Korea-linked)',
     source: 'https://thehackernews.com/2026/11/north-korea-linked-polinrider-poisons.html (citing Apiiro, SafeDep, OpenSourceMalware)',
@@ -55,6 +65,7 @@ export function iocIndex() {
   const nuget = new Map()
   const repos = new Map()
   const files = new Map()
+  const paths = new Map()
   for (const c of IOCS) {
     for (const w of c.wallets || []) strings.push([lc(w), c, 'wallet address'])
     for (const s of c.strings || []) strings.push([lc(s), c, 'campaign marker'])
@@ -63,9 +74,10 @@ export function iocIndex() {
     for (const p of c.npm || []) npm.set(p, c)
     for (const p of c.nuget || []) nuget.set(lc(p), c)
     for (const r of c.repos || []) repos.set(lc(r), c)
+    for (const p of c.paths || []) paths.set(lc(p), c)
     for (const f of c.files || []) files.set(lc(f), c)
   }
-  return { strings, npm, nuget, repos, files }
+  return { strings, npm, nuget, repos, files, paths }
 }
 
 const IP_BOUNDARY = /[0-9.]/

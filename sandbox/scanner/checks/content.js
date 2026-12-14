@@ -770,6 +770,13 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
     // Classified by the folded name: "next.config.j<U+017F>" is next.config.js to Node on macOS.
     const base = foldPath(name)
     const ext = path.posix.extname(base).slice(1)
+    const relFold = foldPath(rel)
+    for (const [p, campaign] of ioc.paths) {
+      if (relFold !== p && !relFold.endsWith('/' + p)) continue
+      findings.add({ id: 'IOC-MATCH', severity: 'critical', file: rel, evidence: 'file path: ' + rel,
+        title: `File path matches a known ${campaign.campaign} indicator`,
+        detail: `Reported in public research (snapshot ${IOC_SNAPSHOT_DATE}): ${campaign.source}` })
+    }
     if (ioc.files.has(base)) {
       const c = ioc.files.get(base)
       findings.add({ id: 'IOC-MATCH', severity: 'critical', file: rel, evidence: `file name: ${name}`,
