@@ -50,6 +50,8 @@ npm/yarn/pnpm lifecycle scripts (`preinstall`, `install`, `postinstall`, `prepar
 - **That list can be incomplete** (old v1 lockfiles, `file:` and git dependencies, projects in subfolders), so "no scripts found" is never treated as "no scripts". **git-bouncer never runs install scripts on your machine:** the handoff always installs with `npm ci --ignore-scripts`. Running them is a separate step you take yourself (`npm rebuild`) after reading the list.
 
 ### T2. The repo runs code when you merely open it
+
+[AI Hulud](https://www.air.security/blog-posts/ai-hulud) (December 2026) used several agent and editor configurations to launch one committed loader. The scanner correlates their targets even when no download appears in the command. It approximates shell syntax and instruction intent. Dynamically constructed paths may escape recognition, and legitimate shared setup scripts can also trigger a finding.
 - `.vscode/tasks.json` with `"runOn": "folderOpen"` → FAIL. Workspace settings that select executables (`typescript.tsdk`, interpreter paths, terminal profiles) → WARN.
 - Dev containers: `initializeCommand` runs **on your host** → FAIL. Mounting `~/.ssh`, cloud credentials or the Docker socket → FAIL. In-container lifecycle commands → listed.
 - AI coding agents: committed `.claude/settings.json` hooks, MCP server configs (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`) that launch local commands → WARN (FAIL with download-and-execute), plus download-and-run instructions in `AGENTS.md`/`CLAUDE.md`. These files are checked in every folder of the repo, not only at its root. Configuration for agents and editors git-bouncer does not model (opencode, aider, Codex CLI, JetBrains run configurations, Zed and others) is a coverage gap: such a repo is never a clean pass.
@@ -58,6 +60,8 @@ npm/yarn/pnpm lifecycle scripts (`preinstall`, `install`, `postinstall`, `prepar
 - **No limit hides an auto-run file.** The repo root and the folders editors and agents read (`.vscode`, `.devcontainer`, `.claude`, `.cursor`, `.gemini`, `.roo`, `.husky`, `.github`) are listed in full before anything else, and every matching file is checked, not the first N. Instruction files are found at any depth. Anything that still can't be checked (an unreadable file or folder, a file over 16 MiB, more than 400,000 files and folders) is reported as a coverage gap, so the result is INCOMPLETE, never a pass. (Fixed in 1.0.1: GHSA-mqx2-c936-684c.)
 
 ### T3. Hidden code
+
+A network-exposed Vite development server can expose the host to [CVE-2026-140097](https://github.com/vitejs/vite/security/advisories/GHSA-p4f5-76q4-ffq7). The scanner checks literal host settings, local version evidence and suspicious Node server hooks. It cannot establish actual network reachability, evaluate dynamic configuration or detect an implant present only in a running process.
 - Code pushed hundreds of columns right (PolinRider's trick) → FAIL.
 - Decode-then-execute (`eval(atob(…))`, `exec(base64.b64decode(…))`) → FAIL.
 - Trojan Source bidi controls, Unicode tag characters and variation-selector smuggling → FAIL in code; invisible characters → WARN/FAIL by density.

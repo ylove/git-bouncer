@@ -587,6 +587,40 @@ const UNMODELED_TOOLS = [
   ['Roo Code (custom modes)', /(^|\/)\.roomodes$/, 'Custom modes change what the agent may do without asking.'],
 ]
 
+const interpreter = /^(?:nodejs|node|bun|deno|tsx|ts-node|python3?|bash|sh|zsh|pwsh|powershell)(?:\.exe)?$/i
+// Keep arguments together across quotes. Only a program or an interpreter's script
+// operand is a target. A path passed to echo, a formatter or a test runner isn't.
+export function committedTargetsInCommand(cmd, base, byFold, instructions) {
+  const matches = new Set()
+  const seen = new Set()
+  let start = true
+  let until = -1
+  for (const m of cmd.matchAll(/(?:[^\s"'`;&|()]|"[^"\n]*"|'[^'\n]*')+|[\n;&|()]/g)) {
+    let word = m[0].replace(/["']/g, '').replaceAll('\\', '/')
+    if (/^[\n;&|()]$/.test(word)) { start = true; until = -1; continue }
+    if (m.index <= until && (/^-/.test(word) || word === 'run')) continue
+    if ((instructions || start) && interpreter.test(path.posix.basename(word))) {
+      until = instructions ? m.index + 200 : Infinity
+      start = false
+      continue
+    }
+    if (start && /^(?:env|exec|command|[a-z_]\w*=.*)$/i.test(word)) continue
+    const operand = m.index <= until
+    const direct = start && !instructions
+    start = false
+    until = -1
+    if (!(operand || direct)) continue
+    word = word.replace(/^\$(?:\{(?:CLAUDE_PROJECT_DIR|workspaceFolder|PWD)\}|PWD)(?=\/)/, '.')
+    if (!word || /^(?:\/|[a-z]:|\$)/i.test(word)) continue
+    const key = foldPath(path.posix.normalize(path.posix.join(base, word)))
+    if (key === '..' || key.startsWith('../')) continue
+    if (seen.has(key)) continue
+    seen.add(key)
+    for (const file of byFold.get(key) ?? []) matches.add(file)
+  }
+  return matches
+}
+
 /**
  * @param {string} root
  * @param {object} findings
@@ -661,7 +695,6 @@ export async function autorunChecks(root, findings, limitsIn = {}, aliases = new
   const targets = new Map()
   const sizes = new Map()
   const hidden = /(^|\/)\.(github|claude|gemini|cursor|vscode|devcontainer|codex|windsurf|roo|opencode)\//
-  const interpreter = /^(?:nodejs|node|bun|deno|tsx|ts-node|python3?|bash|sh|zsh|pwsh|powershell)(?:\.exe)?$/i
   const script = /\.(?:[cm]?[jt]sx?|pyw?|sh|bash|zsh|fish|ps1|psm1|cmd|bat|rb|pl|php|exe)$/i
   function original(rel) {
     if (!aliases.size) return rel
@@ -672,36 +705,6 @@ export async function autorunChecks(root, findings, limitsIn = {}, aliases = new
       rel = aliases.get(prefix) + rel.slice(prefix.length)
     }
     return rel
-  }
-
-  // Keep arguments together across quotes. Only a program or an interpreter's script
-  // operand is a target. A path passed to echo, a formatter or a test runner isn't.
-  function committedTargetsInCommand(cmd, base, byFold, instructions) {
-    const matches = new Set()
-    let start = true
-    let until = -1
-    for (const m of cmd.matchAll(/(?:[^\s"'`;&|()]|"[^"\n]*"|'[^'\n]*')+|[\n;&|()]/g)) {
-      let word = m[0].replace(/["']/g, '').replaceAll('\\', '/')
-      if (/^[\n;&|()]$/.test(word)) { start = true; until = -1; continue }
-      if (m.index <= until && (/^-/.test(word) || word === 'run')) continue
-      if ((instructions || start) && interpreter.test(path.posix.basename(word))) {
-        until = m.index + 200
-        start = false
-        continue
-      }
-      if (start && /^(?:env|exec|command|[a-z_]\w*=.*)$/i.test(word)) continue
-      const operand = m.index <= until
-      const direct = start && !instructions
-      start = false
-      until = -1
-      if (!(operand || direct)) continue
-      word = word.replace(/^\$(?:\{(?:CLAUDE_PROJECT_DIR|workspaceFolder|PWD)\}|PWD)(?=\/)/, '.')
-      if (!word || /^(?:\/|[a-z]:|\$)/i.test(word)) continue
-      const key = foldPath(path.posix.normalize(path.posix.join(base, word)))
-      if (key === '..' || key.startsWith('../')) continue
-      for (const file of byFold.get(key) ?? []) matches.add(file)
-    }
-    return matches
   }
 
   async function runs(rel, family, commands, instructions = false) {

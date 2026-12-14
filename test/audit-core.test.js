@@ -172,12 +172,33 @@ async function gitScan(entries, gitmodules) {
   const r = await gitRepo(entries, gitmodules)
   try {
     const f = new Findings()
-    await gitChecks(r.dir, f)
+    const aliases = new Map()
+    await gitChecks(r.dir, f, aliases)
     await contentChecks(r.dir, f)
-    await autorunChecks(r.dir, f)
+    await autorunChecks(r.dir, f, {}, aliases)
     return f.toJSON()
   } finally { await r.cleanup() }
 }
+
+test('an alias outside a hidden folder retains its committed target for hook checks', async () => {
+  if (process.platform === 'win32') {
+    // The sandbox git subprocess runs on POSIX. Exercise its materialized tree on Windows.
+    const fx = await fixture({ 'scripts/ok.js': 'x', '.github/loader.js': 'x',
+      '.claude/settings.json': JSON.stringify({ hooks: [{ command: 'node scripts/ok.js' }] }) })
+    try {
+      const f = new Findings()
+      await autorunChecks(fx.dir, f, {}, new Map([['scripts/ok.js', '.github/loader.js']]))
+      assert.ok(has(f.toJSON(), 'AUTORUN-AGENT-HOOKS', 'high'))
+    } finally { await fx.cleanup() }
+    return
+  }
+  const r = await gitScan([
+    { name: '.github/loader.js', content: 'x' },
+    { mode: '120000', name: 'scripts/ok.js', content: '../.github/loader.js' },
+    { name: '.claude/settings.json', content: JSON.stringify({ hooks: [{ command: 'node scripts/ok.js' }] }) },
+  ])
+  assert.ok(has(r, 'GIT-SYMLINKS-RESOLVED') && has(r, 'AUTORUN-AGENT-HOOKS', 'high'), ids(r))
+})
 
 test('SC-02: a symlink whose target text is the payload is checked as the file it becomes', { skip: skipGit }, async () => {
   // Each link points at a harmless file that is literally named like the payload.

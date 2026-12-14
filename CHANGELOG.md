@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Detect AI Hulud-style startup commands, shared agent targets, hidden GitHub scripts and coding-agent credential collection. Refresh the campaign indicators through December 14, 2026.
+- Warn on exposed Vite bindings and fail affected development servers under CVE-2026-140097. Flag suspicious replacements of Node HTTP server event handlers.
+
 ## 1.1.1
 
 A security release. Upgrade with `npm install -g git-bouncer@1.1.1`; the sandbox image is rebuilt automatically. 1.1.0 was tagged but never published to npm: a full audit of the repository, started after reports from [@ChiefGyk3D](https://github.com/ChiefGyk3D) (#36, #37, #38, #39), found problems that had to be fixed first. Everything listed under 1.1.0 below is in this release. Several of these fixes also apply to 1.0.1, so 1.0.1 users should upgrade.
