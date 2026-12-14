@@ -253,3 +253,24 @@ test('campaign path matches only the folded hidden path, including in subproject
   assert.deepEqual(r.filter(x => x.id === 'IOC-MATCH' && x.severity === 'critical').map(x => x.file).sort(),
     ['a/.GitHub/ſetup.js', 'b.js'])
 })
+
+test('agent credentials require distinct indicators or a second risk', async () => {
+  const one = j('.cod', 'ex/auth.json')
+  const r = await scan({ 'x.js': one.repeat(3), 'y.py': one + j(' .gemini/', 'oauth_creds.json'),
+    'z': '#!/bin/sh\n' + one + ' ~/.aws/credentials', 'notes.md': one + ' ~/.aws/credentials' })
+  assert.deepEqual(r.filter(x => x.id === 'CRED-AGENT-HARVEST').map(x => x.file).sort(), ['y.py', 'z'])
+})
+
+test('server instrumentation warns, hidden route or shutdown handling fails', async () => {
+  const patch = j('http.Server.prototype.', 'emit = handler')
+  const r = await scan({ 'a.ts': patch, 'b.js': patch + j('; process.', 'on("SIGTERM", handler)'),
+    'c.mjs': j("import { Server } from 'node:http'; Server.prototype.", "emit = handler; req.url; inflateRawSync(data)") })
+  for (const file of ['a.ts', 'b.js', 'c.mjs']) assert.ok(r.some(x => x.file === file && x.id === 'C2-HTTP-SERVER-HOOK' &&
+    x.severity === (file === 'a.ts' ? 'medium' : 'high')), ids(r))
+})
+
+test('GitHub script rule distinguishes action and workflow files from hidden loaders', async () => {
+  const r = await scan({ '.github/actions/a/index.js': 'x'.repeat(300000), '.github/workflows/ci.yml': 'name: ci',
+    '.github/scripts/build.js': 'x', '.github/init.sh': 'x', '.github/sub/x.js': 'x'.repeat(300000), 'setup.js': 'x' })
+  assert.deepEqual(ids(r).filter(x => x.startsWith('GITHUB-')).sort(), ['GITHUB-HIDDEN-SCRIPT:high', 'GITHUB-HIDDEN-SCRIPT:medium'])
+})
