@@ -100,6 +100,7 @@ async function toolVersions() {
 
 async function main() {
   await toolVersions()
+  const aliases = new Map()
   if (!values['no-clone']) {
     try {
       validateCloneInput(values.url, values.ref)
@@ -130,7 +131,7 @@ async function main() {
       report.errorDetail = (e.stderr || '').trim().split('\n').slice(-3).join(' ').slice(0, 400)
       return
     }
-    await timed('git', () => gitChecks(values.dir, findings))
+    await timed('git', () => gitChecks(values.dir, findings, aliases))
   }
   // Each phase on its own: one that throws is recorded (the report's status becomes "error", so the result
   // is incomplete), and the phases after it still run. A crash in the .NET phase used to cancel the
@@ -146,7 +147,7 @@ async function main() {
     }
   }
   report.stats = await phase('content', 'content checks', () => contentChecks(values.dir, findings), null)
-  await phase('autorun', 'auto-run checks', () => autorunChecks(values.dir, findings))
+  await phase('autorun', 'auto-run checks', () => autorunChecks(values.dir, findings, {}, aliases))
   // .NET (1.1.0): project files as text, NuGet packages downloaded from nuget.org and read as data.
   // Before the npm install, so the walk sees only what the repo committed; its resolved packages go
   // to the OSV check below as one more lockfile.
