@@ -16,6 +16,7 @@
 import { readdir, open, constants } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
+import { viteConfig, viteFinding } from './vite.js'
 import { excerpt } from '../findings.js'
 import { iocIndex, matchIocStrings, IOC_SNAPSHOT_DATE } from './iocs.js'
 import { foldPath } from '../paths.js'
@@ -908,6 +909,7 @@ export async function contentChecks(root, findings, { maxEntries = MAX_ENTRIES }
       }
       continue
     }
+    if (/^vite\.config\.[cm]?[jt]s$/.test(base)) await viteFinding(root, rel, viteConfig(text), findings)
     const executable = SCRIPT_EXT.has(scriptExt) || buf.subarray(0, 2).toString() === '#!'
     const github = executable && /(?:^|\/)\.github\/(?!actions\/|issue_template\/)/.test(relFold)
     const textChecks = (t, out) => {

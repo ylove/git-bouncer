@@ -274,3 +274,15 @@ test('GitHub script rule distinguishes action and workflow files from hidden loa
     '.github/scripts/build.js': 'x', '.github/init.sh': 'x', '.github/sub/x.js': 'x'.repeat(300000), 'setup.js': 'x' })
   assert.deepEqual(ids(r).filter(x => x.startsWith('GITHUB-')).sort(), ['GITHUB-HIDDEN-SCRIPT:high', 'GITHUB-HIDDEN-SCRIPT:medium'])
 })
+
+test('Vite config exposure respects project scope, comments, preview and exact pins', async () => {
+  const pkg = version => JSON.stringify({ devDependencies: { vite: version } })
+  const r = await scan({ 'package.json': pkg('7.3.7'), 'vite.config.ts': 'export default { server: { host: true } }',
+    'ui/package.json': pkg('7.3.8'), 'ui/VITE.config.mts': 'server: { host: "0.0.0.0" }',
+    'preview/package.json': pkg('7.3.7'), 'preview/vite.config.js': "preview: { host: '::' }",
+    'safe/vite.config.ts': "/* server: {host:true} */ server: {host:'localhost'}",
+    'unknown/vite.config.cts': 'server: {host:true}', 'unknown/package.json': pkg('^7.3.7') })
+  const hits = r.filter(x => x.id === 'VITE-HOST-EXPOSED')
+  assert.equal(hits.length, 4, ids(r))
+  for (const hit of hits) assert.equal(hit.severity, hit.file === 'vite.config.ts' ? 'high' : 'medium')
+})
