@@ -468,14 +468,14 @@ async function inventory(root, { maxEntries }) {
     const dirs = []
     for (const e of ents) {
       const r = rel ? `${rel}/${e.name}` : e.name
-      if (e.isDirectory()) { if (e.name !== '.git') dirs.push(r) } else if (e.isFile()) files.push({ rel: r, fold: foldPath(r) })
+      if (e.isDirectory()) { if (e.name !== '.git') dirs.push(r) } else if (e.isFile()) files.push({ rel: r, fold: agentPath(r) })
     }
     return dirs
   }
 
   const queue = []
   for (const dir of await list('')) {
-    const fold = foldPath(dir)
+    const fold = agentPath(dir)
     if (!AUTORUN_DIRS.has(fold)) { queue.push(dir); continue }
     for (const sub of await list(dir)) {
       if (fold === '.devcontainer') pushAll(queue, await list(sub)) // .devcontainer/<name>/devcontainer.json
@@ -587,6 +587,9 @@ const UNMODELED_TOOLS = [
   ['Roo Code (custom modes)', /(^|\/)\.roomodes$/, 'Custom modes change what the agent may do without asking.'],
 ]
 
+// Cyrillic small e is a visual look-alike, separate from filesystem case folding.
+// Recognize this particular agent folder without changing global path semantics.
+const agentPath = rel => foldPath(rel).replace(/(^|\/)\.claud\u0435(?=\/|$)/g, '$1.claude')
 const interpreter = /^(?:nodejs|node|bun|deno|tsx|ts-node|python3?|bash|sh|zsh|pwsh|powershell)(?:\.exe)?$/i
 // Keep arguments together across quotes. Only a program or an interpreter's script
 // operand is a target. A path passed to echo, a formatter or a test runner isn't.
@@ -612,7 +615,7 @@ export function committedTargetsInCommand(cmd, base, byFold, instructions) {
     if (!(operand || direct)) continue
     word = word.replace(/^\$(?:\{(?:CLAUDE_PROJECT_DIR|workspaceFolder|PWD)\}|PWD)(?=\/)/, '.')
     if (!word || /^(?:\/|[a-z]:|\$)/i.test(word)) continue
-    const key = foldPath(path.posix.normalize(path.posix.join(base, word)))
+    const key = agentPath(path.posix.normalize(path.posix.join(base, word)))
     if (key === '..' || key.startsWith('../')) continue
     if (seen.has(key)) continue
     seen.add(key)
@@ -708,16 +711,19 @@ export async function autorunChecks(root, findings, limitsIn = {}, aliases = new
   }
 
   async function runs(rel, family, commands, instructions = false) {
-    const folded = foldPath(rel)
+    const folded = agentPath(rel)
     const parts = folded.split('/')
     const dir = parts.findLastIndex(p => hidden.test(p + '/') || p === '.husky')
     const base = projectOf(rel, dir < 0 ? 1 : parts.length - dir)
     let risky = false
+    const examined = new Set()
     for (const cmd of commands) {
+      if (examined.has(cmd)) continue
+      examined.add(cmd)
       if (!instructions && /\b(?:(?:node(?:js)?|python3?)\s+-(?:e|c)\b[^\n]{0,512}(?:base64|eval\s*\(|Buffer\.from|atob\s*\()|(?:powershell|pwsh)(?:\.exe)?\s+(?:-\S{1,60}\s+){0,12}-enc(?:odedcommand)?\b)/i.test(cmd)) risky = true
       for (const file of committedTargetsInCommand(cmd, base, byFold, instructions)) {
         const target = original(file)
-        const key = foldPath(target)
+        const key = agentPath(target)
         if (!sizes.has(file)) {
           let fh
           try {
@@ -733,7 +739,7 @@ export async function autorunChecks(root, findings, limitsIn = {}, aliases = new
         }
         const { bytes, executable } = sizes.get(file)
         if (!executable || /(^|\/)\.github\/workflows\/.*\.ya?ml$/.test(key)) continue
-        if (hidden.test(key) || hidden.test(foldPath(file)) || bytes > 256 * 1024) risky = true
+        if (hidden.test(key) || hidden.test(agentPath(file)) || bytes > 256 * 1024) risky = true
         if (!targets.has(key)) targets.set(key, { target, refs: new Map() })
         targets.get(key).refs.set(family, rel)
       }
@@ -960,8 +966,8 @@ export async function autorunChecks(root, findings, limitsIn = {}, aliases = new
       continue
     }
     const toolCommands = findKeys(conf, /^(tool)?(discovery|call)command$/i).map(([, v]) => cmdText(v))
-    const local = await runs(f.rel, 'gemini', [...toolCommands, ...commandStrings(conf.hooks)])
-    const cmds = [...findKeys(conf, /^(tool)?(discovery|call)command$/i).map(([k, v]) => `${k}: ${cmdText(v)}`), ...(conf.hooks && typeof conf.hooks === 'object' && Object.keys(conf.hooks).length ? [`hooks: ${cmdText(conf.hooks)}`] : [])]
+    const local = await runs(f.rel, 'gemini', toolCommands.concat(commandStrings(conf.hooks)))
+    const cmds = [...toolCommands, ...(conf.hooks && typeof conf.hooks === 'object' && Object.keys(conf.hooks).length ? [`hooks: ${cmdText(conf.hooks)}`] : [])]
     if (cmds.length) {
       findings.add({ id: 'AUTORUN-AGENT-HOOKS', severity: local || cmds.some(c => fetchAndRun(c)) ? 'high' : 'medium', file: f.rel,
         evidence: cmds.join(' | ').slice(0, 200), title: 'Repo configures commands your AI agent runs automatically',
@@ -973,7 +979,7 @@ export async function autorunChecks(root, findings, limitsIn = {}, aliases = new
   const mcpFiles = []
   for (const rel of ['.mcp.json', '.cursor/mcp.json', '.vscode/mcp.json', '.gemini/settings.json', '.roo/mcp.json', '.kiro/settings/mcp.json', '.amazonq/mcp.json', '.windsurf/mcp_config.json', 'opencode.json', 'opencode.jsonc']) pushAll(mcpFiles, await readAnywhere(rel))
   for (const f of mcpFiles) {
-    const family = foldPath(f.rel).match(/(?:^|\/)\.(gemini|cursor|vscode)\//)?.[1] ?? 'mcp'
+    const family = foldPath(f.rel).match(/(?:^|\/)\.(gemini|cursor|vscode)\/[^/]+$/)?.[1] ?? 'mcp'
     const conf = parse(f)
     if (!conf) {
       const flat = unescapeJson(f.text)
@@ -1059,12 +1065,13 @@ export async function autorunChecks(root, findings, limitsIn = {}, aliases = new
   // 8. Hidden instructions for AI agents in instruction files (INSTRUCTION_FILES above). Last, so a repo
   //    stuffed with instruction files can't use up the read budget before the checks above.
   for (const f of await readEach(matching(INSTRUCTION_FILES), 'medium')) {
-    const name = foldPath(f.rel)
+    const name = agentPath(f.rel)
     const cursor = /(?:^|\/)\.cursor\/rules\/.+\.mdc?$/.test(name)
     const front = cursor && /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---(?:\s|$)/.exec(f.text.slice(0, 4096))
     const always = /(?:^|\/)(?:claude(?:\.local)?\.md|gemini\.md|agents(?:\.override)?\.md|\.(?:cursor|windsurf|cline)rules|\.github\/copilot-instructions\.md)$/.test(name) ||
       (front && /^[ \t]*alwaysApply:[ \t]*true[ \t]*(?:#.*)?$/im.test(front[1]))
-    const family = cursor ? 'cursor' : name.match(/(?:^|\/)\.?(claude|gemini|cursor|windsurf|cline|agents|github)/)?.[1] ?? 'agent'
+    const family = cursor ? 'cursor' : path.posix.basename(name).match(/^\.?(claude|gemini|cursor|windsurf|cline|agents)/)?.[1] ??
+      name.match(/(?:^|\/)\.(claude|gemini|cursor|windsurf|cline|github)\//)?.[1] ?? 'agent'
     const local = await runs(f.rel, family, [f.text], true)
     if (local || fetchAndRun(f.text)) {
       findings.add({ id: 'AUTORUN-AGENT-INSTRUCTIONS', severity: always ? 'high' : 'medium', file: f.rel,

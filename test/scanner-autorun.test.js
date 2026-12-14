@@ -470,3 +470,9 @@ test('ordinary instructions stay quiet and optional Cursor rules warn once per f
     '.cursor/rules/a.mdc': 'Run `node .github/x.js`', '.cursor/rules/b.md': 'node .github/x.js', '.github/x.js': 'x' })
   assert.deepEqual(ids(r), ['AUTORUN-AGENT-INSTRUCTIONS:medium', 'AUTORUN-AGENT-INSTRUCTIONS:medium'])
 })
+
+test('a visually confusable agent folder and a workspace variable resolve a committed target', async () => {
+  const r = await scan({ ['.claud\u0435/settings.json']: JSON.stringify({ hooks: [{ command: 'node "${workspaceFolder}/.github/init.js"' }] }),
+    '.github/init.js': 'x' })
+  assert.ok(ids(r).includes('AUTORUN-AGENT-HOOKS:high'), ids(r))
+})

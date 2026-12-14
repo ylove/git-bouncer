@@ -12,7 +12,7 @@ export function isViteVulnerableCve2026140097(version) {
   if (major === 4 || major === 5) return true
   if (major === 6) return minor < 4 || (minor === 4 && patch < 6)
   if (major === 7) return minor < 3 || (minor === 3 && patch < 8)
-  return major === 8 && (minor === 0 || patch < [0, 7, 5, 7][minor])
+  return major === 8 && (minor === 0 || (minor <= 3 && patch < [0, 7, 5, 7][minor]))
 }
 
 async function metadata(dir, name, max) {
@@ -59,7 +59,9 @@ export function viteCommand(cmd) {
   for (const segment of cmd.split(/[;&|\n]/)) {
     const words = segment.trim().replace(/["']/g, '').split(/\s+/)
     let i = 0
-    while (/^(?:\w+=.*|env|cross-env|npx|npm|exec|pnpm|yarn|bunx|bun|run|dlx|--yes|-y)$/.test(words[i] ?? '')) i++
+    while (/^(?:\w+=.*|env|cross-env)$/.test(words[i] ?? '')) i++
+    if (words[i] === 'npm' && words[i + 1] !== 'exec') continue
+    while (/^(?:npx|npm|exec|pnpm|yarn|bunx|bun|dlx|--yes|-y)$/.test(words[i] ?? '')) i++
     if (!/(?:^|[\\/])vite(?:\.cmd)?$/i.test(words[i])) continue
     const preview = words[i + 1] === 'preview'
     if (/^(?:build|optimize)$/.test(words[i + 1])) continue
