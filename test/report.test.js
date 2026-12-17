@@ -257,3 +257,9 @@ test('the pnpm command git-bouncer suggests never runs a pnpmfile', async () => 
   const { manualInstallHint } = await import('../src/handoff.js')
   assert.match(manualInstallHint('pnpm'), /--ignore-scripts --ignore-pnpmfile/)
 })
+
+test('a scanner report missing the model phase is incomplete', () => {
+  const report = good()
+  delete report.timings.model
+  assert.equal(extractReport(frame(report), N).complete, false)
+})

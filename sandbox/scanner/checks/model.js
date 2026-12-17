@@ -72,6 +72,7 @@ export function parseModelfile(text) {
       parts.push(value.split('"""', 1)[0])
       value = parts.join('\n')
     }
+    if (blocks.length >= 8192) return { blocks, complete: false }
     blocks.push({ kind, line, value })
   }
   return { blocks, complete }
@@ -90,7 +91,7 @@ async function range(url, start, end, request) {
     if ([301, 302, 303, 307, 308].includes(r.status)) {
       await r.body?.cancel()
       const location = r.headers.get('location')
-      if (!location || /[^\x21-\x7e]|\\/.test(location)) throw Error('Invalid redirect')
+      if (!location || /^(?:https:)?\/\/[^/]*[@%]/i.test(location) || /[^\x21-\x7e]|\\/.test(location)) throw Error('Invalid redirect')
       url = new URL(location, url)
       continue
     }
@@ -139,7 +140,7 @@ function templates(raw, tokenizer) {
   if (tokenizer && data && typeof data === 'object' && !Array.isArray(data) && !('chat_template' in data)) return []
   const value = data?.chat_template ?? data
   if (typeof value === 'string') return [value]
-  if (Array.isArray(value) && value.every(x => typeof x?.template === 'string')) return value.map(x => x.template)
+  if (Array.isArray(value) && value.length <= 8192 && value.every(x => typeof x?.template === 'string')) return value.map(x => x.template)
   throw Error('Unsupported template')
 }
 
@@ -153,19 +154,23 @@ export async function modelChecks(root, findings, options = {}) {
   const ioc = iocIndex()
   let requests = 0
   let remaining = 256 * MiB
+  let count = 0
   for (const file of files.sort((a, b) => secondary(a) - secondary(b))) {
     const base = foldPath(path.basename(file))
     const binary = base.endsWith('.gguf')
     const tokenizer = base === 'tokenizer_config.json'
     const model = /^modelfile(?:\.|$)|\.modelfile$/.test(base)
     if (!binary && !model && !tokenizer && !/(?:^|\.)chat_template\.jinja$/.test(base) && base !== 'chat_template.json') continue
+    if (++count > 8192 || remaining <= 0) {
+      findings.add({ id: 'SCAN-TRUNCATED', file, severity: 'medium', title: 'Model inspection budget exhausted' })
+      break
+    }
     const abs = path.join(root, file)
     const inspect = (text, sourceKind, line) => inspectModelTemplate({ file, findings, ioc, text, sourceKind, line })
     const gap = id => findings.add({ file, id, severity: 'medium', title: 'Model metadata could not be fully inspected',
       detail: 'Check the file format, size limits and availability of the model header before use.' })
     let failure = binary ? 'MODEL-GGUF-MALFORMED' : 'MODEL-TEMPLATE-UNPARSABLE'
     try {
-      if (remaining <= 0) { gap(failure); continue }
       if (binary) {
         let marker
         try { marker = await readText(abs, 1024) } catch { /* binary data */ }
@@ -186,6 +191,9 @@ export async function modelChecks(root, findings, options = {}) {
       remaining -= raw.length
       if (model) {
         const { blocks, complete } = parseModelfile(raw)
+        for (const hit of matchIocStrings(raw, ioc)) {
+          findings.add({ file, id: 'IOC-MATCH', severity: 'critical', title: hit.campaign, detail: hit.source })
+        }
         if (!complete) gap(failure)
         for (const { kind, line, value } of blocks) {
           if (['SYSTEM', 'TEMPLATE', 'MESSAGE'].includes(kind)) inspect(value, kind, line)

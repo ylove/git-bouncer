@@ -17,7 +17,7 @@ export function spec(ecosystem, value) {
   const m = py
     ? /^([a-z0-9][\w.-]*)(?:\[([\w., -]+)\])?\s*(.*)$/i.exec(value)
     : /^((?:@[\w.-]+\/)?[\w.-]+)(?:@(.+))?$/.exec(value)
-  if (!m || m[1].length > 214 || /(?:^|\/)\.{1,2}$/.test(m[1])) bad()
+  if (!m || (py && !/[a-z0-9]$/i.test(m[1])) || m[1].length > 214 || /(?:^|\/)\.{1,2}$/.test(m[1])) bad()
   const range = (py ? m[3] : m[2] || '').trim().replace(/^\((.*)\)$/, '$1')
   if (py && range && !/^[<>=!~]/.test(range)) bad()
   if (!/^[\w.*^~!<>=,| +\-]*$/.test(range)) bad()
@@ -58,9 +58,10 @@ function tokenize(cmd) {
 }
 
 async function local(root, file) {
+  if (/^[a-z]+:|^[/\\]/i.test(file)) source()
   const base = await realpath(root)
   const name = path.resolve(base, file)
-  if (path.relative(base, name).startsWith('..') || await realpath(name) !== name) source()
+  if (path.isAbsolute(path.relative(base, name)) || path.relative(base, name).startsWith('..') || await realpath(name) !== name) source()
   const h = await open(name, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const st = await h.stat()
@@ -101,7 +102,7 @@ export async function parseCommand(cmd, cwd = process.cwd()) {
   if (!cmd || cmd.length > 262144) bad()
   const { segments, unsafe } = tokenize(cmd)
   const roots = [], flags = {}, constraints = new Map()
-  let files = 0
+  let files = 0, changedDirectory = false
   function add(node) {
     if (roots.length >= 250) bad()
     roots.push(node)
@@ -112,7 +113,7 @@ export async function parseCommand(cmd, cwd = process.cwd()) {
     let noDeps = false, ignoreScripts = false
     for (let i = 0; i < words.length; i++) {
       const word = words[i]
-      if (word === '--no-deps') { noDeps = true; continue }
+      if (word === '--no-deps') { if (ecosystem !== 'PyPI') bad(); noDeps = true; continue }
       if (word === '--ignore-scripts') { ignoreScripts = true; continue }
       if (/^(?:-D|-g|-y|-U|--global|--yes|--save-dev|--save|--upgrade|--user|--quiet|--no-cache-dir|--)$/.test(word)) continue
       const opt = /^(--(?:constraint|requirement|index-url|extra-index-url|registry|find-links|editable|package))(?:=(.*))?$|^(-[rcife])(.*)$/.exec(word)
@@ -121,6 +122,7 @@ export async function parseCommand(cmd, cwd = process.cwd()) {
         const val = opt[2] ?? (opt[4] || words[++i])
         if (!val) bad()
         if (['-r', '-c', '--requirement', '--constraint'].includes(key)) {
+          if (changedDirectory) bad()
           if (++files > 8 || ecosystem !== 'PyPI') bad()
           const data = await local(cwd, val)
           for (const raw of data.replace(/\\\r?\n/g, '').split('\n')) {
@@ -143,7 +145,7 @@ export async function parseCommand(cmd, cwd = process.cwd()) {
       }
       if (word.startsWith('-')) bad()
       if (runner && roots.length > start) break
-      if (words[i + 1] === '@') source()
+      if (words[i + 1] === '@' || word === '..' || word === '.') source()
       const node = spec(ecosystem, word)
       if (constraint) constraints.set(node.name, node.range)
       else add(node)
@@ -155,15 +157,22 @@ export async function parseCommand(cmd, cwd = process.cwd()) {
     }
   }
   for (const words of segments) {
+    if (['cd', 'pushd', 'popd'].includes(words[0])) changedDirectory = true
+    const joined = words.join(' ')
+    const nested = /\b(?:pip3?|npm|pnpm|poetry|pipx|uv|yarn|bun)\s+(?:install|i|add|exec|run)\b|\b(?:npx|bunx|uvx)\s+/
+    if (unsafe && (nested.test(joined) || /\bbase64\s+(?:-d|--decode)\b/.test(cmd) && /\|\s*(?:sh|bash|zsh|eval)\b/.test(cmd))) bad()
     const pos = words.findIndex(w => managers.test(path.basename(w)))
     if (pos < 0) {
-      if (/\b(?:pip3?|npm|pnpm|poetry|pipx|uv|yarn|bun|npx|bunx|uvx)\s+(?:install|i|add|exec|run)\b/.test(words.join(' '))) bad()
+      if (nested.test(joined) || /\b(?:pip3?|npm|pnpm|yarn|bun)\.(?:exe|cmd)\b/i.test(joined)) bad()
       continue
     }
     let manager = path.basename(words[pos])
     const rest = words.slice(pos + 1)
     if (/^python/.test(manager)) {
-      if (rest[0] !== '-m' || rest[1] !== 'pip') continue
+      if (rest[0] !== '-m' || rest[1] !== 'pip') {
+        if (nested.test(joined)) bad()
+        continue
+      }
       manager = 'pip'
       rest.splice(0, 2)
     }
@@ -174,12 +183,13 @@ export async function parseCommand(cmd, cwd = process.cwd()) {
       if (rest.some(x => ['install', 'i', 'add', 'exec'].includes(x)) || unsafe && rest[0]?.includes('$')) bad()
       continue
     }
+    if (['echo', 'printf'].includes(words[0])) continue
     if (unsafe || words.slice(0, pos).some(w => w.includes('=') || w === 'cd')) bad()
     if (!['uvx', 'npx', 'bunx'].includes(manager)) rest.shift()
     const before = roots.length
     await args(rest, py ? 'PyPI' : 'npm', runner)
     if (before === roots.length) {
-      if (py || runner) bad()
+      if (py || runner || changedDirectory) bad()
       await project(cwd, add, flags)
       if (before === roots.length) flags.partial = true
     }

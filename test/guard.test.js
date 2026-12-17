@@ -160,3 +160,19 @@ test('cached clean graph makes zero additional calls and offline misses never pa
     assert.ok(r.findings.some(f => f.id === 'GUARD-OFFLINE-OR-UNAVAILABLE'))
   }
 })
+
+test('partial graphs, invalid responses and unreachable registries never pass', async () => {
+  const packages = {}
+  for (let i = 0; i < 9; i++) packages['dep' + i] = { deps: ['dep' + (i + 1)] }
+  const cmd = 'pip install dep0'
+  const mock = registry(packages)
+  const r = await guard({ cmd, ...mock })
+  assert.equal(r.decision, 'warn')
+  assert.equal(mock.calls.length, 8)
+  for (const response of [new Response(null, { status: 503 }), new Response('bad json'), new Response('x'.repeat(2097153))]) {
+    assert.equal((await guard({ cmd, noCache: true, fetchImpl: async () => response })).decision, 'warn')
+  }
+  for (const command of ['sh -c "npx hidden"', 'cd nested && npm i', 'python -c "pip install demo"', 'npm install --no-deps demo']) {
+    assert.equal((await guard({ cmd: command, ...mock })).decision, 'block')
+  }
+})

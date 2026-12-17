@@ -8,11 +8,11 @@ const registries = new Set(['pypi.org', 'registry.npmjs.org', 'api.osv.dev'])
 
 async function json(url, options, body, compact) {
   const target = new URL(url)
-  if (options.offline || target.protocol !== 'https:' || !registries.has(target.host)) throw Error('Unavailable')
+  if (options.deadline.aborted || options.offline || target.protocol !== 'https:' || !registries.has(target.host)) throw Error('Unavailable')
   const response = await (options.fetchImpl ?? fetch)(url, {
     method: body ? 'POST' : 'GET', body: body && JSON.stringify(body),
     headers: { Accept: compact ? 'application/vnd.npm.install-v1+json' : 'application/json', 'Content-Type': 'application/json' },
-    redirect: 'error', signal: AbortSignal.timeout(5000),
+    redirect: 'error', signal: AbortSignal.any([options.deadline, AbortSignal.timeout(5000)]),
   })
   if (!response.ok || Number(response.headers.get('content-length')) > cap) {
     await response.body?.cancel()
@@ -61,6 +61,9 @@ async function metadata(node, options) {
   }
   const release = data.versions[version]
   if (!release || (release.version && release.version !== version)) throw Error('Invalid release')
+  for (const map of [release.dependencies, release.optionalDependencies]) {
+    if (map !== undefined && (!map || typeof map !== 'object' || Array.isArray(map))) throw Error('Invalid dependencies')
+  }
   const deps = { ...release.dependencies, ...release.optionalDependencies }
   return { version, created: Date.parse(data.time?.created) || null,
     deps: Object.entries(deps).map(([key, value]) => key + '@' + value),
@@ -69,6 +72,7 @@ async function metadata(node, options) {
 
 function child(node, raw) {
   if (typeof raw !== 'string' || raw.length > 2048) throw Error('Unknown dependency')
+  if (node.ecosystem === 'npm' && raw.includes(';')) throw Error('Unknown dependency')
   const [value, marker] = raw.split(';')
   if (marker) {
     const extra = /^\s*extra\s*==\s*['"]([^'"]+)['"]\s*$/.exec(marker)
@@ -84,7 +88,6 @@ async function advisories(nodes, options, store, flags) {
     if (!node.version) continue
     const key = ['osv', node.ecosystem, node.name, node.version].join(':')
     if (!unique.has(key)) unique.set(key, node)
-    else node.duplicate = true
   }
   const pending = []
   for (const [key, node] of unique) {
@@ -100,6 +103,10 @@ async function advisories(nodes, options, store, flags) {
       if (!Array.isArray(results) || results.length !== batch.length) throw Error('Incomplete batch')
       for (const [index, result] of results.entries()) {
         const [key, node] = batch[index]
+        if (!result || typeof result !== 'object' || Array.isArray(result) || result.error || result.vulns === null) {
+          flags.partial = true
+          continue
+        }
         const hits = result.vulns ?? []
         if (result.next_page_token || !Array.isArray(hits)) flags.partial = true
         if (!Array.isArray(hits)) continue
@@ -128,10 +135,12 @@ async function advisories(nodes, options, store, flags) {
 
 export async function resolveGraph({ roots, flags, constraints }, options = {}) {
   if (!roots.length) return { nodes: [], flags }
+  options = { ...options, deadline: AbortSignal.timeout(15000) }
   const store = await cache(options.noCache)
   const ioc = iocIndex()
   const nodes = [], seen = new Set()
   let level = roots
+  let edgeBudget = 10000
   for (let depth = 0; level.length; depth++) {
     const current = []
     for (const item of level) {
@@ -164,7 +173,7 @@ export async function resolveGraph({ roots, flags, constraints }, options = {}) 
     for (const node of current) {
       if (node.noDeps) continue
       for (const raw of node.deps ?? []) {
-        if (level.length >= 1000) { flags.partial = true; break }
+        if (--edgeBudget < 0 || level.length >= 1000) { flags.partial = true; break }
         try {
           const dep = child(node, raw)
           if (dep) level.push(dep)
