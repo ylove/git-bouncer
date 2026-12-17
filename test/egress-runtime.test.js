@@ -329,3 +329,10 @@ test('an interrupt while the sandbox is being set up waits for the engine comman
   assert.equal(fake.containers.size, 0, 'the proxy created after the interrupt is removed too')
   assert.equal(fake.networks.size, 0)
 })
+
+test('only Hugging Face scans permit model storage redirects', () => {
+  for (const host of ['*.hf.co', '*.huggingface.co']) {
+    assert.ok(egressAllowlist('https://huggingface.co/a/b.git').includes(host))
+    assert.ok(!egressAllowlist('https://github.com/a/b.git').includes(host))
+  }
+})

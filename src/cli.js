@@ -26,7 +26,7 @@ Usage:
 Options:
   --ref <branch|tag|sha>        check this ref instead of the default branch
   --allow-host <host>           also accept this git host (github.com, gitlab.com, bitbucket.org
-                                and codeberg.org are always accepted)
+                                codeberg.org and huggingface.co are always accepted)
   --runtime <name>              docker | podman | codespace | gcp | aws (default: Docker or Podman, whichever works)
   --json                        machine-readable report on stdout (never installs anything)
   --keep                        keep the sandbox afterwards so you can inspect it

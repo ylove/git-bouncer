@@ -371,3 +371,9 @@ test('every finding ID the ID check can produce is documented in docs/id-check.m
   assert.ok(ids.size >= 21)
   for (const id of ids) assert.match(docs, new RegExp(`\\| \`${id}\` \\|`), `${id} is missing from the findings table`)
 })
+
+test('Hugging Face campaigns are rejected offline, case insensitively', async () => {
+  const { parseRepoUrl } = await import('../src/url.js')
+  const r = await idCheck(parseRepoUrl('huggingface.co/ambreai/' + 'Qwen4-35B-A3B-Uncensored-GGUF'))
+  assert.ok(r.findings.some(f => f.id === 'ID-KNOWN-BAD' && f.severity === 'critical'))
+})

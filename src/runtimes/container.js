@@ -61,7 +61,9 @@ export const EGRESS_HOSTS = Object.freeze([
 
 /** The proxy's allowlist for a scan of `url`: its git host, then EGRESS_HOSTS. */
 export function egressAllowlist(url) {
-  return [...new Set([new URL(url).hostname.toLowerCase(), ...EGRESS_HOSTS])]
+  const host = new URL(url).hostname.toLowerCase()
+  const modelHosts = host === 'huggingface.co' ? ['*.huggingface.co', '*.hf.co'] : []
+  return [...new Set([host, ...modelHosts, ...EGRESS_HOSTS])]
 }
 
 // Names of everything one scan creates. The suffixes are how the stale sweep finds proxies and networks.

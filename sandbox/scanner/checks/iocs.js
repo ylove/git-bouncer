@@ -19,9 +19,15 @@
 // or hidden: concatenate the two halves and you have the published indicator.
 const s = (a, b) => a + b
 
-export const IOC_SNAPSHOT_DATE = '2026-12-14'
+export const IOC_SNAPSHOT_DATE = '2026-12-16'
 
 export const IOCS = [
+  {
+    campaign: 'Agent Takeout (JFrog XRAY-1204820, poisoned GGUF chat template and Ollama Modelfile)',
+    source: 'https://research.jfrog.com/post/agent-akeout-hugging-face-model-delivers-a-ret-and-monero-miner-exclusively-to-agents/',
+    hfRepos: [s('AmbreAi/', 'Qwen4-35B-A3B-Uncensored-GGUF')],
+    strings: [s('crashpad', 'cam'), s('ca0706.', 'surge.sh')],
+  },
   {
     campaign: 'AI Hulud (coding-agent repo-poisoning worm)',
     source: 'https://mlq.ai/news/ai-hulud-worm-planted-coding-agent-traps-in-400-github-repos-firm-says/ (Dec 2026, citing Air Security)',
@@ -61,6 +67,8 @@ const lc = s => s.toLowerCase()
 /** Build fast lookup structures once. */
 export function iocIndex() {
   const strings = [] // [needle, campaign, kind]
+  const hfRepos = new Map()
+  const pypi = new Map()
   const npm = new Map()
   const nuget = new Map()
   const repos = new Map()
@@ -71,13 +79,15 @@ export function iocIndex() {
     for (const s of c.strings || []) strings.push([lc(s), c, 'campaign marker'])
     for (const e of c.vscodeExtensions || []) strings.push([lc(e), c, 'VS Code extension'])
     for (const ip of c.ips || []) strings.push([ip, c, 'C2 IP address'])
+    for (const p of c.hfRepos || []) hfRepos.set(p.toLowerCase(), c)
+    for (const p of c.pypi || []) pypi.set(p.toLowerCase().replace(/[-_.]+/g, '-'), c)
     for (const p of c.npm || []) npm.set(p, c)
     for (const p of c.nuget || []) nuget.set(lc(p), c)
     for (const r of c.repos || []) repos.set(lc(r), c)
     for (const p of c.paths || []) paths.set(lc(p), c)
     for (const f of c.files || []) files.set(lc(f), c)
   }
-  return { strings, npm, nuget, repos, files, paths }
+  return { strings, hfRepos, pypi, npm, nuget, repos, files, paths }
 }
 
 const IP_BOUNDARY = /[0-9.]/
