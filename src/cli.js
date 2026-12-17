@@ -1,6 +1,7 @@
 // Command-line entry point. Parses arguments, then hands off to the command.
 // Kept small on purpose: parsing and validation here, real work in the modules it calls.
 
+import { agents, hookInit } from './hook-init.js'
 import { parseArgs } from 'node:util'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
@@ -21,6 +22,9 @@ Usage:
   git bouncer <url> [dir]       the same, as a git subcommand
   bouncer scan <url>            check only; never touches your disk
   bouncer doctor                show which sandbox runtimes are available
+  bouncer guard --cmd <command> | --pypi <spec...> | --npm <spec...> | --hook <agent>
+             [--policy balanced|strict] [--offline] [--no-cache] [--json]
+  bouncer hook-init [claude|gemini|cursor]   print opt-in shell hook JSON
   bouncer shell-init [shell]    print an opt-in function so "git clone <url> --bouncer" works
 
 Options:
@@ -59,7 +63,7 @@ const OPTIONS = {
   version: { type: 'boolean', short: 'v', default: false },
 }
 const RUNTIMES = ['docker', 'podman', 'codespace', 'gcp', 'aws']
-const COMMANDS = ['clone', 'scan', 'doctor', 'shell-init', 'help', 'version']
+const COMMANDS = ['guard', 'hook-init', 'clone', 'scan', 'doctor', 'shell-init', 'help', 'version']
 
 /**
  * Parse argv into a validated command. Throws UsageError for anything malformed.
@@ -67,6 +71,28 @@ const COMMANDS = ['clone', 'scan', 'doctor', 'shell-init', 'help', 'version']
  * @param {{asGitSubcommand?: boolean}} [opts]  true when invoked as `git bouncer ...`
  */
 export function parseCommand(argv, { asGitSubcommand = false } = {}) {
+  if (argv[0] === 'hook-init') {
+    if (argv.length > 2 || !agents.includes(argv[1] ?? 'claude')) throw new UsageError('Use hook-init [claude|gemini|cursor].')
+    return { command: 'hook-init', agent: argv[1] }
+  }
+  if (argv[0] === 'guard') {
+    let parsed
+    try {
+      parsed = parseArgs({ args: argv.slice(1), allowPositionals: true, options: {
+        cmd: { type: 'string' }, hook: { type: 'string' }, policy: { type: 'string', default: 'balanced' },
+        pypi: { type: 'boolean' }, npm: { type: 'boolean' }, offline: { type: 'boolean' },
+        'no-cache': { type: 'boolean' }, json: { type: 'boolean' },
+      } })
+    } catch (e) { throw new UsageError(e.message) }
+    const { values: v, positionals: packages } = parsed
+    if ([v.cmd, v.hook, v.pypi, v.npm].filter(x => x !== undefined).length !== 1 ||
+        (v.hook !== undefined && !agents.includes(v.hook)) || !['balanced', 'strict'].includes(v.policy) ||
+        Boolean(v.pypi || v.npm) !== Boolean(packages.length)) {
+      throw new UsageError('Choose one guard input and a valid policy. See bouncer --help.')
+    }
+    return { command: 'guard', options: { ...v, noCache: v['no-cache'], packages,
+      ecosystem: v.pypi ? 'PyPI' : v.npm ? 'npm' : undefined } }
+  }
   let parsed
   try {
     parsed = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true })
@@ -209,6 +235,13 @@ export async function main(argv, { asGitSubcommand = false, stdout = process.std
   }
 
   switch (cmd.command) {
+    case 'hook-init':
+      stdout.write(JSON.stringify(hookInit(cmd.agent), null, 2) + '\n')
+      return EXIT.PASS
+    case 'guard': {
+      const { runGuard } = await import('./commands/guard.js')
+      return runGuard(cmd.options, { stdout, ...deps })
+    }
     case 'help':
       stdout.write(`${HELP}\n`)
       return EXIT.PASS

