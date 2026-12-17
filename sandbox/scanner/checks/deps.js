@@ -1,3 +1,4 @@
+import { KNOWN_INSTALL_SCRIPTS, KNOWN_PY_INDEXES } from './registry-data.js'
 // Dependency checks, run inside the sandbox after the content checks.
 //
 // Order matters:
@@ -66,16 +67,6 @@ const HARMLESS_NPMRC = new Set(['save-exact', 'save-prefix', 'save', 'save-dev',
 const HARMLESS_NPMRC_VALUES = new Map([['ignore-scripts', 'true'], ['package-lock', 'true'], ['strict-ssl', 'true'], ['replace-registry-host', 'npmjs'],
   ['frozen-lockfile', 'true'], ['prefer-frozen-lockfile', 'true'], ['verify-store-integrity', 'true'], ['offline', 'false'], ['allow-git', 'none']])
 
-// Packages whose install scripts are well known and expected (native binaries, prebuilt downloads).
-// Only trusted when the package really came from the npm registry. Additions need a reason.
-const KNOWN_INSTALL_SCRIPTS = new Set([
-  'esbuild', 'sharp', '@swc/core', 'puppeteer', 'bcrypt', 'sqlite3', 'better-sqlite3', 'canvas', 'node-sass',
-  'protobufjs', 'core-js', 'core-js-pure', 'es5-ext', 'vue-demi', 'husky', 'nodemon', 'electron', '@prisma/client', 'prisma',
-  '@prisma/engines', '@parcel/watcher', 'cypress', 'lefthook', 'msw', 'unrs-resolver', '@biomejs/biome', 'fsevents',
-  'node-gyp', 'grpc', '@grpc/grpc-js', 'deasync', 'utf-8-validate', 'bufferutil', 'cpu-features', 'ssh2', 'leveldown',
-  'workerd', '@sentry/cli', 'nx', 'playwright', 'playwright-core', 'spawn-sync', 'iltorb', 'nice-napi', 'argon2',
-])
-
 // npm runs these on install: the root project's own lifecycle scripts, plus "dependencies" (npm 7+).
 // "pnpm:devPreinstall" is pnpm's own root hook: it runs on every local `pnpm install`.
 const LIFECYCLE = ['preinstall', 'install', 'postinstall', 'prepare', 'preprepare', 'postprepare', 'prepublish', 'dependencies', 'pnpm:devPreinstall']
@@ -91,7 +82,6 @@ const LOCKFILE_NAMES = new Set(['package-lock.json', 'npm-shrinkwrap.json', 'yar
   'go.mod', 'Gemfile.lock', 'composer.lock', 'pubspec.lock', 'mix.lock', 'gradle.lockfile', 'pom.xml'])
 /** Compare hosts after parsing; a regex on the raw string would accept https://evil.example/registry.npmjs.org. */
 const isRegistryUrl = u => { try { const x = new URL(u); return x.protocol === 'https:' && REGISTRY_HOSTS.has(x.hostname) } catch { return false } }
-const KNOWN_PY_INDEXES = /^https:\/\/(download\.pytorch\.org|pypi\.nvidia\.com|data\.pyg\.org)\//
 
 const MAX_CONFIG_BYTES = 16 * 1024 * 1024
 const MAX_LOCKFILE_BYTES = 64 * 1024 * 1024
