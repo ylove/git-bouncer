@@ -19,7 +19,7 @@ const cleanId = async () => ({ findings: [], facts: {}, complete: true })
 const frame = (nonce, { findings = [], extra = {} } = {}) => {
   const report = { schema: 1, status: 'ok', target: { url: 'https://github.com/owner/repo.git', commit: COMMIT, tree: TREE },
     packageManager: { kind: 'none' }, scanner: { version: '9.8.7', iocSnapshot: '2026-01-01' },
-    timings: { clone: 1, git: 1, content: 1, autorun: 1, dotnet: 1, dependencies: 1 }, findings, ...extra }
+    timings: { clone: 1, git: 1, content: 1, autorun: 1, model: 1, dotnet: 1, dependencies: 1 }, findings, ...extra }
   return `-----BEGIN BOUNCER REPORT ${nonce}-----\n${JSON.stringify(report)}\n-----END BOUNCER REPORT ${nonce}-----\n`
 }
 const runtimeFor = text => ({ name: 'stub', describe: () => 'stub', available: async () => ({ ok: true }), scan: async ({ nonce }) => ({ reportText: typeof text === 'function' ? text(nonce) : text, session: { name: 'x' } }), readFile: async () => null, destroy: async () => {} })

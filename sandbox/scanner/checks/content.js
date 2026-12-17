@@ -704,7 +704,7 @@ const actsOn = rel => {
  * The order holds even when the listing stops at `maxEntries`, and every folder that can't be listed
  * is added to `unreadable` (a coverage gap, never a silent skip).
  */
-async function listFiles(root, findings, maxEntries, unreadable) {
+export async function listFiles(root, findings, maxEntries, unreadable, reportModules = true) {
   const out = []
   const queue = ['']
   let entries = 0
@@ -723,7 +723,7 @@ async function listFiles(root, findings, maxEntries, unreadable) {
       if (ent.isDirectory()) {
         if (ent.name === '.git' && relDir === '') continue
         // These checks run before anything is installed, so any node_modules here was committed.
-        if (foldPath(ent.name) === 'node_modules' && nmReported++ < 5) {
+        if (reportModules && foldPath(ent.name) === 'node_modules' && nmReported++ < 5) {
           findings.add({ id: 'REPO-COMMITTED-NODE-MODULES', severity: 'medium', file: rel, title: 'node_modules is committed to the repo',
             detail: 'Committed dependencies bypass the lockfile and registry checks, and Node will load them from here. It\'s scanned like the rest of the repo, but nothing verifies where it came from.' })
         }

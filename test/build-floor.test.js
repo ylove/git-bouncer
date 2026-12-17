@@ -103,7 +103,7 @@ test('build floor: the content check adds it for a real folder (the issue #36 re
 // Host side: said as "build it in a sandbox", exit code 2, never 0.
 const sink = () => ({ text: '', write(s) { this.text += s } })
 const frame = (nonce, findings) => `-----BEGIN BOUNCER REPORT ${nonce}-----\n${JSON.stringify({ schema: 1, status: 'ok', target: { url: 'https://github.com/owner/repo.git', commit: 'a'.repeat(40), tree: 'b'.repeat(40) },
-  packageManager: { kind: 'none' }, timings: { clone: 1, git: 1, content: 1, autorun: 1, dotnet: 1, dependencies: 1 }, findings })}\n-----END BOUNCER REPORT ${nonce}-----\n`
+  packageManager: { kind: 'none' }, timings: { clone: 1, git: 1, content: 1, autorun: 1, model: 1, dotnet: 1, dependencies: 1 }, findings })}\n-----END BOUNCER REPORT ${nonce}-----\n`
 const floor = { id: 'BUILD-UNVERIFIED-CARGO', severity: 'medium', title: 'Open and build this Rust (Cargo) project only in a throwaway environment' }
 const scan = async (findings, args = ['--json']) => {
   const out = sink(); const err = sink()

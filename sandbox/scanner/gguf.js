@@ -1,4 +1,5 @@
 // GGUF v2/v3 little-endian metadata only. Never follow tensor offsets.
+import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
 
 export const MAX_GGUF_LOCAL_HEADER_BYTES = 16 * 1024 * 1024
@@ -66,7 +67,7 @@ export function parseGgufHeader(input) {
 }
 
 export async function readGgufHeader(file) {
-  const handle = await open(file, 'r')
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW)
   try {
     const buf = Buffer.allocUnsafe(Math.min((await handle.stat()).size, MAX_GGUF_LOCAL_HEADER_BYTES))
     let end = 0

@@ -11,7 +11,7 @@ const frame = (obj, nonce = N) => `noise\n-----BEGIN BOUNCER REPORT ${nonce}----
 const good = (over = {}) => ({
   schema: 1, status: 'ok', target: { url: 'https://github.com/a/b.git', commit: SHA, tree: SHA, defaultBranch: 'main' },
   packageManager: { kind: 'npm', lockfile: 'package-lock.json', generatedLockfile: false, installed: true },
-  timings: { clone: 1, git: 1, content: 1, autorun: 1, dotnet: 1, dependencies: 1 }, findings: [], ...over,
+  timings: { clone: 1, git: 1, content: 1, autorun: 1, model: 1, dotnet: 1, dependencies: 1 }, findings: [], ...over,
 })
 
 test('a well-formed report is complete', () => {

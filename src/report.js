@@ -11,7 +11,7 @@ const MAX_REPORT_BYTES = 8 * 1024 * 1024
 const MAX_FINDINGS = 500
 const ID = /^[A-Z0-9]+(?:-[A-Z0-9]+)*$/
 const SHA = /^[0-9a-f]{40}$/
-const REQUIRED_PHASES_CLONE = ['clone', 'git', 'content', 'autorun', 'dotnet', 'dependencies']
+const REQUIRED_PHASES_CLONE = ['clone', 'git', 'content', 'autorun', 'model', 'dotnet', 'dependencies']
 
 const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : null)
 
