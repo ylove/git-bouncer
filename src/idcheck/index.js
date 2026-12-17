@@ -112,6 +112,16 @@ export async function idCheck(target, { api, now = Date.now(), iocs } = {}) {
         `The well-known ${famous.name} is at github.com/${famous.home}. git-bouncer can't tell whether this one is an official mirror, a fork, or someone else's code with a borrowed name, so don't trust it because of its name.`,
         `official: github.com/${famous.home}`)
     }
+    if (target.provider === 'huggingface') {
+      const snapshot = iocs === undefined ? await loadIocs() : iocs && { campaigns: iocs }
+      const hit = snapshot && indexIocRepos(snapshot.campaigns).hfRepos.get((owner + '/' + repo).toLowerCase())
+      if (hit) add('ID-KNOWN-BAD', 'critical', hit.campaign, hit.source)
+      if (!snapshot) add('ID-IOC-UNAVAILABLE', 'medium', 'Missing campaign list', 'Could not check this Hugging Face repository offline.')
+      add('ID-REDUCED', 'info', 'Reduced Hugging Face ID check', snapshot
+        ? 'Checked names and known-bad Hugging Face repositories offline. Publisher history is unavailable.'
+        : 'Only name checks were available.')
+      return { findings, facts, complete: !!snapshot }
+    }
     add('ID-REDUCED', 'info', `Reduced ID check: ${host} isn't GitHub`,
       `git-bouncer can only look up accounts and repositories on GitHub. For ${host} it checked the names (look-alikes and famous project names), but not whether the repo exists, how old it or its owner is, whether it's a fork, or the known-bad list (which names github.com repos). Account names on ${host} are separate from GitHub's: an owner called "microsoft" there isn't necessarily Microsoft.`)
     // Complete: everything that can be checked for this host was. The reduced scope is permanent and

@@ -169,7 +169,7 @@ test('D-06: a phase that throws does not cancel the phases after it; the report 
     const report = JSON.parse(out.split('\n').find(l => l.startsWith('{')))
     assert.equal(report.status, 'error')
     assert.match(report.error, /\.NET checks crashed: boom in the \.NET phase/)
-    for (const p of ['content', 'autorun', 'dotnet', 'dependencies']) assert.equal(typeof report.timings[p], 'number', `${p} ran`)
+    for (const p of ['content', 'autorun', 'model', 'dotnet', 'dependencies']) assert.equal(typeof report.timings[p], 'number', `${p} ran`)
     assert.ok(report.packageManager, 'the dependency phase reported')
     assert.ok(report.findings.some(f => f.id === DOTNET_FLOOR_ID), 'the content phase\'s findings are kept')
     assert.ok(report.findings.some(f => f.id === 'SCRIPT-ROOT-LIFECYCLE'), `the dependency phase's findings are there: ${report.findings.map(f => f.id)}`)

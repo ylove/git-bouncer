@@ -138,3 +138,10 @@ test('validateRef refuses option injection and invalid ref names', () => {
     assert.throws(() => validateRef(r), UsageError, JSON.stringify(r))
   }
 })
+
+test('Hugging Face accepts only model roots', () => {
+  assert.equal(parseRepoUrl('huggingface.co/a/b').url, 'https://huggingface.co/a/b.git')
+  for (const page of ['tree', 'blob', 'resolve', 'discussions']) {
+    assert.throws(() => parseRepoUrl('https://huggingface.co/a/b/' + page + '/main'), e => e.hint.includes('--ref'))
+  }
+})

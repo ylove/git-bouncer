@@ -18,6 +18,7 @@ import { parseArgs } from 'node:util'
 import { readFileSync } from 'node:fs'
 import { Findings } from './findings.js'
 import { hardenedClone, gitChecks, validateCloneInput } from './clone.js'
+import { modelChecks } from './checks/model.js'
 import { contentChecks } from './checks/content.js'
 import { autorunChecks } from './checks/autorun.js'
 import { dependencyChecks } from './checks/deps.js'
@@ -149,6 +150,10 @@ async function main() {
   report.stats = await phase('content', 'content checks', () => contentChecks(values.dir, findings), null)
   await phase('autorun', 'auto-run checks', () => autorunChecks(values.dir, findings, {}, aliases))
   // .NET (1.1.0): project files as text, NuGet packages downloaded from nuget.org and read as data.
+  await phase('model', 'model metadata checks', () => modelChecks(values.dir, findings, {
+    url: values.url, commit: report.target.commit, noClone: values['no-clone'],
+  }), null)
+
   // Before the npm install, so the walk sees only what the repo committed; its resolved packages go
   // to the OSV check below as one more lockfile.
   const dotnet = await phase('dotnet', '.NET checks', () => dotnetChecks(values.dir, findings), { found: false, osvLockfile: null, cleanup: async () => {} })

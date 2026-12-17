@@ -33,9 +33,11 @@ export async function loadIocs(moduleUrl = IOC_MODULE) {
  * GitHub names ignore case, so "Carol-White-Super/cloud" and "carol-white-super/CLOUD" are one repo.
  */
 export function indexIocRepos(campaigns) {
+  const hfRepos = new Map()
   const repos = new Map()
   const owners = new Map()
   for (const campaign of campaigns) {
+    for (const entry of campaign.hfRepos ?? []) hfRepos.set(entry.toLowerCase(), campaign)
     for (const entry of campaign.repos ?? []) {
       if (typeof entry !== 'string' || !/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(entry)) continue
       const key = entry.toLowerCase()
@@ -44,5 +46,5 @@ export function indexIocRepos(campaigns) {
       if (!owners.has(owner)) owners.set(owner, { campaign, repo: entry })
     }
   }
-  return { repos, owners }
+  return { repos, owners, hfRepos }
 }

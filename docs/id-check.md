@@ -29,6 +29,7 @@ Severities mean the same as everywhere else in git-bouncer ([`src/verdict.js`](.
 
 | ID | Severity | Plain-language meaning |
 |---|---|---|
+| `ID-KNOWN-BAD` | critical | Hugging Face repository in the offline campaign list. |
 | `ID-IOC-REPO` | critical | This exact repo is named in public reporting about a malware campaign. Don't clone it, open it, or run anything from it. |
 | `ID-IOC-OWNER` | high | The same account published a repo that's named in malware reporting. Accounts like that usually exist only to spread malware. |
 | `ID-OWNER-CHANGED-HANDS` | high | The owner's name is on the well-known list, but GitHub says a different account holds it now (its account ID doesn't match). Names can be given up and registered again by anyone. |

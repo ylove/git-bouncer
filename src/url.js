@@ -22,6 +22,7 @@ export const KNOWN_HOSTS = Object.freeze({
   'gitlab.com': 'gitlab',
   'bitbucket.org': 'bitbucket',
   'codeberg.org': 'codeberg',
+  'huggingface.co': 'huggingface',
 })
 
 // GitHub's own rules: owners are 1-39 alphanumerics or single hyphens (no leading hyphen).
@@ -118,11 +119,11 @@ export function parseRepoUrl(input, { allowHosts = [] } = {}) {
   const segments = pathPart.replace(/\/+$/, '').replace(/\.git$/, '').split('/')
 
   // Links to pages inside a repo: explain instead of guessing.
-  const pageAt = provider === 'gitlab' ? segments.indexOf('-') : (['github', 'bitbucket', 'codeberg'].includes(provider) && segments.length > 2 ? 2 : -1)
+  const pageAt = provider === 'gitlab' ? segments.indexOf('-') : (['github', 'bitbucket', 'codeberg', 'huggingface'].includes(provider) && segments.length > 2 ? 2 : -1)
   if (pageAt > 0) {
     const repoPath = segments.slice(0, pageAt).join('/')
     const kind = segments[pageAt + (provider === 'gitlab' ? 1 : 0)]
-    const hint = kind === 'tree' || kind === 'blob'
+    const hint = provider === 'huggingface' || kind === 'tree' || kind === 'blob'
       ? `That's a link to a page inside the repo. Use https://${host}/${repoPath} and pass the branch or tag with --ref <name>.`
       : `That's a link to a page inside the repo. Use https://${host}/${repoPath}`
     throw new UsageError("That isn't a repository URL.", hint)
@@ -133,7 +134,7 @@ export function parseRepoUrl(input, { allowHosts = [] } = {}) {
   if (segments.some(s => s === '' || s.startsWith('-') || !PATH_SEGMENT.test(s))) {
     throw new UsageError('That is not a valid repository path.')
   }
-  if (['github', 'bitbucket', 'codeberg'].includes(provider) && segments.length !== 2) {
+  if (['github', 'bitbucket', 'codeberg', 'huggingface'].includes(provider) && segments.length !== 2) {
     throw new UsageError("That isn't a repository URL.", `Expected https://${host}/<owner>/<repo>.`)
   }
   if (segments.length < 2) throw new UsageError('Expected at least <owner>/<repo> in the URL path.')

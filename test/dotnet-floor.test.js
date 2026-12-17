@@ -101,7 +101,7 @@ const idCheck = async () => ({ findings: [], facts: { ownerType: 'Organization' 
 const FLOOR = { id: DOTNET_FLOOR_ID, severity: 'medium', title: 'Build this .NET project only in a throwaway environment', file: 'App.csproj' }
 function frame(nonce, findings, pm = { kind: 'dotnet', dotnet: true }) {
   const report = { schema: 1, status: 'ok', target: { url: 'https://github.com/owner/repo.git', commit: 'a'.repeat(40), tree: 'b'.repeat(40) },
-    packageManager: pm, timings: { clone: 1, git: 1, content: 1, autorun: 1, dotnet: 1, dependencies: 1 }, findings }
+    packageManager: pm, timings: { clone: 1, git: 1, content: 1, autorun: 1, model: 1, dotnet: 1, dependencies: 1 }, findings }
   return `-----BEGIN BOUNCER REPORT ${nonce}-----\n${JSON.stringify(report)}\n-----END BOUNCER REPORT ${nonce}-----\n`
 }
 async function run(args, findings) {
