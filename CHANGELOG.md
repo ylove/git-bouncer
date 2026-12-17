@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.0 (unreleased)
+
+- Scan Hugging Face model repositories, GGUF metadata, Ollama Modelfiles and tokenizer templates. Report incomplete model coverage and check known campaigns offline through December 16, 2026.
+- Add `bouncer guard` for pre-install PyPI and npm dependency checks, including transitive OSV advisories, and `bouncer hook-init` for opt-in Claude Code, Gemini CLI and Cursor integration.
+
 ## 1.1.2
 
 A security release. Upgrade with `npm install -g git-bouncer@1.1.2`; the sandbox image is rebuilt automatically. If you used the GitHub Codespaces runtime with 1.1.1, upgrade: from this release on, 1.1.1 refuses to create a Codespace and says so, because the Codespace configuration it checks for has changed.

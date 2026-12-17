@@ -234,3 +234,53 @@ A known-vulnerable package whose advisory describes embedded malware or a backdo
 ## Adding a check
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md#adding-a-detection). Every check needs a public write-up of the technique, a test that generates a minimal fixture, and a test proving a legitimate look-alike doesn't trigger it.
+
+## Model files
+
+The model phase scans folded filenames throughout the checkout. It reads GGUF v2/v3 string metadata, Ollama Modelfiles, Hugging Face tokenizer configurations and chat templates. Template text is never rendered. A model can still produce unsafe output even when its metadata looks clean.
+
+| Finding | Severity | What to review |
+| --- | --- | --- |
+| `ID-KNOWN-BAD` | critical | A Hugging Face repository matches the offline campaign list. The host stops before download. |
+| `IOC-MATCH` | critical | Model text matches a published indicator. |
+| `MODEL-TEMPLATE-EXEC` | high | Shell execution or a download command in model instructions. |
+| `MODEL-TEMPLATE-FORCED-TOOLCALL` | high | A prefilled tool call or a first-turn tool imperative. Historical assistant calls and schema examples alone are allowed. |
+| `MODEL-TEMPLATE-PROMPT-INJECTION` | medium or high | An external link or concealment language. Hiding an action or artifact raises severity. |
+| `MODEL-MODELFILE-UNTRUSTED-BASE` | medium | An absolute path, traversal or remote URL in FROM or ADAPTER. |
+| `MODEL-GGUF-SUSPICIOUS-META` | medium or high | Concealment or commands in another metadata field. |
+| `MODEL-GGUF-MALFORMED` | medium, incomplete | The local header is invalid, truncated or exceeds a parser limit. |
+| `MODEL-GGUF-LFS-UNINSPECTED` | medium, incomplete | An LFS header could not be retrieved and fully inspected. |
+| `MODEL-TEMPLATE-UNPARSABLE` | medium, incomplete | Model instructions could not be fully read or parsed. Invalid JSON also gets a raw text scan. |
+
+The scanner reads up to 16 MiB of GGUF metadata per file, 2 MiB per tokenizer configuration and 1 MiB per other template. It skips array contents and tensor data. Existing large-file coverage warnings still apply. LFS retrieval is restricted to Hugging Face scans. Local pointers and other hosts leave an explicit gap.
+
+## Pre-install dependency guard
+
+Use `bouncer guard --cmd "pip install requests"`, `bouncer guard --pypi 'requests>=2'` or `bouncer guard --npm express`. Pass multiple specs after one ecosystem switch. The default policy is balanced. Add `--policy strict` to block high-severity advisories and unavailable checks. Use `--offline` for cached and static checks only or `--no-cache` to disable cache reads and writes.
+
+| Finding | Decision | Reason |
+| --- | --- | --- |
+| `GUARD-OSV-MALWARE` | block | A direct or transitive package matches a campaign or active OSV malware record. |
+| `GUARD-PKG-NOT-FOUND` | block | A direct package returned 404. |
+| `GUARD-UNTRUSTED-SOURCE` | block | Nonstandard registry, URL, VCS or local source. For a repository, inspect it first with bouncer clone. |
+| `GUARD-CMD-UNPARSABLE` | block | Install arguments are ambiguous, obfuscated or unsupported. |
+| `GUARD-TYPOSQUAT` | warn or block | A direct name resembles a popular package. Disguised spellings and packages younger than 90 days block. |
+| `GUARD-OSV-VULN` | warn or block | CVSS 9+ blocks. Scores from 7 to below 9 and unknown scores warn, or block under strict policy. |
+| `GUARD-SDIST-ONLY` | warn or block | No wheel is listed. Source builds may run code. Packages younger than 30 days block. |
+| `GUARD-NPM-INSTALL-SCRIPT` | warn | A package declares an unexpected lifecycle script. |
+| `GUARD-NEW-PACKAGE` | warn | A direct package was first published less than 14 days ago. |
+| `GUARD-OFFLINE-OR-UNAVAILABLE` | warn or strict block | A network failure, unsupported resolution or resource limit left part of the graph unchecked. |
+
+The guard recognizes pip, uv, poetry, pipx, npm, pnpm, yarn, bun and their supported ephemeral runners. It considers requested extras, requirements and constraints, package.json dependencies and npm lockfile coordinates. Other lockfile formats require review. It uses a subset of stable npm and Python version ranges. Conditional dependencies can be included conservatively. Registry metadata can omit package age or script details. A later installer may select different versions.
+
+### Agent setup
+
+Run one of the following commands and merge its printed JSON into the corresponding configuration. Keep the executable on a trusted PATH. The commands leave existing settings untouched.
+
+| Command | Destination | Event |
+| --- | --- | --- |
+| `bouncer hook-init claude` | `~/.claude/settings.json` | PreToolUse for Bash |
+| `bouncer hook-init gemini` | `~/.gemini/settings.json` | BeforeTool for run_shell_command |
+| `bouncer hook-init cursor` | `.cursor/hooks.json` | beforeShellExecution |
+
+Claude and Gemini keep their normal permission checks after a clean result. Claude and Cursor receive an ask decision on warnings. Gemini receives a denial for manual review because its BeforeTool interface lacks an ask decision. A hook only covers tool calls the agent sends to it. Review agent settings, hook timeouts and other tools separately.

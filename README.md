@@ -44,6 +44,14 @@ Every check, with its severity and a plain-language explanation: [docs/checks.md
 - **Your own cloud:** `--runtime gcp` (Cloud Build) or `--runtime aws` (CodeBuild), with `--dry-run` to see exactly what it would run. These cost money and aren't live-tested by the maintainer; see [docs/cloud.md](docs/cloud.md) for setup and what to check. Issues and PRs for other providers are welcome.
 - **GitHub Codespaces:** if `gh` is signed in (with the `codespace` scope: `gh auth refresh -h github.com -s codespace`), git-bouncer offers to run the check in a throwaway Codespace instead, or use `--runtime codespace`. It uses your account's Codespaces allowance and asks first; the Codespace is created from git-bouncer's own pinned config, never from the repo being checked, and deleted afterwards. See [docs/codespaces.md](docs/codespaces.md).
 
+## Check models and package installs
+
+Run `bouncer scan huggingface.co/owner/model` to inspect GGUF metadata, Ollama Modelfiles and tokenizer templates in the sandbox. An unreadable LFS header leaves the scan incomplete.
+
+Run `bouncer guard --cmd "pip install requests"` or `bouncer guard --npm express` to check dependency metadata and OSV advisories before installing. The guard runs on your machine and sends package names and versions to public services. It never runs the install.
+
+For agent integration, `bouncer hook-init claude`, `bouncer hook-init gemini` and `bouncer hook-init cursor` print configuration you can review and merge yourself. See [checks and limitations](docs/checks.md#pre-install-dependency-guard).
+
 ## More ways to use it
 
 | | |

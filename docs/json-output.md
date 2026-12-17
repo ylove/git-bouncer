@@ -55,3 +55,9 @@ A Rust project with nothing known-bad in it:
 ```json
 {"schema":1,"outcome":"incomplete","verdict":"incomplete","sandbox_only":true,"reason_codes":["BUILD-UNVERIFIED-CARGO"],"target":"github.com/owner/repo","commit":"<40 hex>","tree":"<40 hex>","scanner_version":"1.1.1","counts":{"critical":0,"high":0,"medium":1,"low":0,"info":0,"unknown":0},"problems":[],"findings":[{"id":"BUILD-UNVERIFIED-CARGO","severity":"medium","title":"Open and build this Rust (Cargo) project only in a throwaway environment","detail":"...","file":"Cargo.toml","line":null,"evidence":"Cargo.toml"}]}
 ```
+
+## Model scans and guard output
+
+Scan reports now require a numeric `timings.model` alongside the existing scanner phases. Missing timing data prevents a complete verdict. The coverage codes `MODEL-GGUF-MALFORMED`, `MODEL-GGUF-LFS-UNINSPECTED` and `MODEL-TEMPLATE-UNPARSABLE` appear in `reason_codes` when applicable.
+
+Standalone `guard --json` returns a separate object with `decision` (allow, warn or block) and `findings` (each has an ID in `id`, a severity and optional package name and detail). Exit codes are 0 for allow, 3 for warn, 1 for block and 2 for usage or internal errors. Hook mode emits agent-native JSON and exits 0 for structured decisions, including denials. Malformed or oversized hook requests receive a denial.
