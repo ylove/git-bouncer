@@ -1,9 +1,17 @@
 # Changelog
 
-## 1.2.0 (unreleased)
+## 1.2.0
+
+Upgrade with `npm install -g git-bouncer@1.2.0`. The sandbox image rebuilds automatically. Agent hooks are opt-in.
+
+### Added
 
 - Scan Hugging Face model repositories, GGUF metadata, Ollama Modelfiles and tokenizer templates. Report incomplete model coverage and check known campaigns offline through December 16, 2026.
 - Add `bouncer guard` for pre-install PyPI and npm dependency checks, including transitive OSV advisories, and `bouncer hook-init` for opt-in Claude Code, Gemini CLI and Cursor integration.
+
+### Before enabling the guard
+
+The guard sends package names and versions to public registries and OSV. Use `--offline` for cached and local checks only. Incomplete dependency checks warn by default and block with `--policy strict`. See [guard setup and limitations](docs/checks.md#pre-install-dependency-guard).
 
 ## 1.1.2
 
