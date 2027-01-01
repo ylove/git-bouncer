@@ -11,7 +11,7 @@
 # The final image has no curl/wget, and runs as an unprivileged user.
 
 # ---- stage 1: fetch and verify osv-scanner -----------------------------------------------------
-FROM docker.io/library/node:24-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4fd168c5cc2e384abcbb9d4 AS fetch
+FROM docker.io/library/node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS fetch
 ARG TARGETARCH
 ARG OSV_VERSION=2.7.1
 ARG OSV_SHA256_amd64=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
@@ -36,7 +36,7 @@ RUN set -eu; \
     chmod 0755 /osv-scanner
 
 # ---- stage 2: the sandbox ----------------------------------------------------------------------
-FROM docker.io/library/node:24-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4fd168c5cc2e384abcbb9d4
+FROM docker.io/library/node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
 LABEL org.opencontainers.image.title="git-bouncer sandbox" \
       org.opencontainers.image.source="https://github.com/ylove/git-bouncer" \
       org.opencontainers.image.licenses="Apache-2.0" \
